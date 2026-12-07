@@ -64,7 +64,7 @@ def parse_checksum(stdout: str) -> str:
     return stdout.strip()
 
 
-def checksums_match(observed: str, expected: str, rel_tol: float = 1e-4, abs_tol: float = 1e-6) -> bool:
+def checksums_match(observed: str, expected: str, rel_tol: float = 1e-5, abs_tol: float = 1e-6) -> bool:
     """Compare observed checksum against -O0 reference (exact or float-tolerant)."""
     if not observed or not expected:
         return False
@@ -131,19 +131,21 @@ def _run_pinned(cmd: List[str], timeout: float, cpu_core: int = 2) -> Tuple[floa
     return time.perf_counter() - start, proc.stdout
 
 
-def compile_to_ir(src_path: Path, ll_path: Path, clang_path: str = "clang", timeout: float = 60.0) -> float:
-    """Compile C source to unoptimized LLVM IR with -disable-O0-optnone."""
-    cmd = [
-        clang_path,
-        "-O0",
-        "-Xclang",
-        "-disable-O0-optnone",
-        "-S",
-        "-emit-llvm",
-        str(src_path),
-        "-o",
-        str(ll_path),
-    ]
+def compile_to_ir(
+    src_path: Path,
+    ll_path: Path,
+    clang_path: str = "clang",
+    timeout: float = 60.0,
+    march_native: bool = True,
+) -> float:
+    """
+    Compile C source to unoptimized LLVM IR while preserving TBAA metadata and inline attributes.
+    Uses -O2 -Xclang -disable-llvm-passes so custom passes start from the same IR as -O2/-O3.
+    """
+    cmd = [clang_path, "-O2", "-Xclang", "-disable-llvm-passes"]
+    if march_native:
+        cmd.append("-march=native")
+    cmd.extend(["-S", "-emit-llvm", str(src_path), "-o", str(ll_path)])
     start = time.perf_counter()
     subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=True)
     return time.perf_counter() - start
@@ -155,9 +157,13 @@ def compile_baseline(
     exe_path: Path,
     clang_path: str = "clang",
     timeout: float = 60.0,
+    march_native: bool = True,
 ) -> float:
     """Compile C source directly with a standard optimization flag (-O0..-Os)."""
-    cmd = [clang_path, opt_flag, str(src_path)]
+    cmd = [clang_path, opt_flag]
+    if march_native:
+        cmd.append("-march=native")
+    cmd.append(str(src_path))
     if os.name != "nt":
         cmd.append("-lm")
     cmd.extend(["-o", str(exe_path)])
@@ -169,15 +175,22 @@ def compile_baseline(
 def run_opt_and_compile(
     ll_path: Path,
     passes: str,
-    opt_ll_path: Path,
+    opt_bc_path: Path,
     exe_path: Path,
     clang_path: str = "clang",
     opt_path: str = "opt",
     timeout: float = 60.0,
+    march_native: bool = True,
 ) -> float:
-    """Run opt -passes=<passes> on IR and compile the optimized IR to an executable."""
-    opt_cmd = [opt_path, f"-passes={passes}", str(ll_path), "-S", "-o", str(opt_ll_path)]
-    clang_cmd = [clang_path, str(opt_ll_path)]
+    """
+    Run opt -passes=<passes> on IR to emit bitcode, then run -O3 backend codegen
+    with -Xclang -disable-llvm-passes so backend quality matches -O3.
+    """
+    opt_cmd = [opt_path, f"-passes={passes}", str(ll_path), "-o", str(opt_bc_path)]
+    clang_cmd = [clang_path, "-O3", "-Xclang", "-disable-llvm-passes"]
+    if march_native:
+        clang_cmd.append("-march=native")
+    clang_cmd.append(str(opt_bc_path))
     if os.name != "nt":
         clang_cmd.append("-lm")
     clang_cmd.extend(["-o", str(exe_path)])
@@ -186,6 +199,18 @@ def run_opt_and_compile(
     subprocess.run(opt_cmd, capture_output=True, text=True, timeout=timeout, check=True)
     subprocess.run(clang_cmd, capture_output=True, text=True, timeout=timeout, check=True)
     return time.perf_counter() - start
+
+
+def get_o2_pipeline_string(ll_path: Path, opt_path: str = "opt", timeout: float = 30.0) -> str:
+    """Return the exact pass pipeline string used by `opt -O2` on `ll_path`."""
+    proc = subprocess.run(
+        [opt_path, "-O2", "-print-pipeline-passes", str(ll_path), "-disable-output"],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=True,
+    )
+    return (proc.stdout.strip() or proc.stderr.strip())
 
 
 def time_executable(
@@ -251,11 +276,11 @@ def benchmark_config(
             if ll_path is None:
                 ll_path = tmp / f"{prog_name}.ll"
                 ir_compile_time = compile_to_ir(src_path, ll_path, clang_path=clang_path, timeout=max(60.0, timeout))
-            opt_ll_path = tmp / f"{prog_name}_opt.ll"
+            opt_bc_path = tmp / f"{prog_name}_opt.bc"
             opt_compile_time = run_opt_and_compile(
                 ll_path,
                 passes_or_flag,
-                opt_ll_path,
+                opt_bc_path,
                 exe_path,
                 clang_path=clang_path,
                 opt_path=opt_path,
@@ -333,13 +358,7 @@ def print_o2_pipeline(src_path: Path) -> None:
     with tempfile.TemporaryDirectory(prefix="llvm_pipe_") as tmpdir:
         ll_path = Path(tmpdir) / f"{src_path.stem}.ll"
         compile_to_ir(src_path, ll_path, clang_path=clang_path)
-        proc = subprocess.run(
-            [opt_path, "-O2", "-print-pipeline-passes", str(ll_path), "-disable-output"],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        print(proc.stdout.strip() or proc.stderr.strip())
+        print(get_o2_pipeline_string(ll_path, opt_path=opt_path))
 
 
 def main() -> int:

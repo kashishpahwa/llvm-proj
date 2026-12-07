@@ -86,24 +86,24 @@ Automated exploration, static feature extraction, and rule/ML-based pass-sequenc
 
 ### Step 2: Single-file pipeline check
 ```bash
-clang -O0 -Xclang -disable-O0-optnone -S -emit-llvm bench/mm.c -o mm.ll
-opt -passes="sroa,licm,loop-unroll" mm.ll -S -o mm_opt.ll
-clang mm_opt.ll -lm -o mm_opt
+clang -O2 -Xclang -disable-llvm-passes -march=native -S -emit-llvm bench/mm.c -o mm.ll
+opt -passes="default<O1>,function(loop-simplify,lcssa,loop-interchange,loop-mssa(licm),loop-unroll,loop-vectorize)" mm.ll -o mm_opt.bc
+clang -O3 -march=native -Xclang -disable-llvm-passes mm_opt.bc -lm -o mm_opt
 ./mm_opt
 python scripts/bench.py --program bench/mm.c --print-o2-pipeline
 ```
 
 ### Step 4 & 5: Single pass-list test & baselines (`-O0`, `-O1`, `-O2`, `-O3`, `-Os`)
 ```bash
-python scripts/bench.py --program bench/mm.c --passes "sroa,licm,loop-unroll"
+python scripts/bench.py --program bench/mm.c --passes "default<O1>,function(loop-simplify,lcssa,loop-interchange,loop-vectorize)"
 python scripts/bench.py --baselines
 ```
 
-### Step 6: Random + greedy pass search (headroom test)
+### Step 6: `-O2` seeded + random/greedy pass search
 ```bash
-python scripts/search.py --trials 250 --min-len 5 --max-len 12 --greedy-steps 4
-# If none beat -O3 on runtime, pivot to binary size:
-# python scripts/search.py --trials 250 --target size
+python scripts/search.py --trials 80 --greedy-steps 3
+# Or pivot to binary size:
+# python scripts/search.py --trials 80 --target size
 ```
 
 ### Step 7: Static IR feature extraction

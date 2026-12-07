@@ -113,10 +113,13 @@ def optimize_per_function(src_path: Path, runs: int = 10, timeout: float = 30.0,
                 "branch_density": counts["branches"] / inst,
                 "call_ratio": counts["calls"] / inst,
             }
-            # Remove module-level inline pass for single-function bitcode
-            fn_passes = ",".join(
-                p for p in engine.predict_v1_rules(row).split(",") if p != "inline"
-            )
+            # Apply function-level pipeline per extracted function
+            raw_v1 = engine.predict_v1_rules(row)
+            if raw_v1.startswith("default<O1>,function(") and raw_v1.endswith(")"):
+                inner = raw_v1[len("default<O1>,function("):-1]
+                fn_passes = f"mem2reg,sroa,instcombine,simplifycfg,{inner}"
+            else:
+                fn_passes = ",".join(p for p in raw_v1.split(",") if p != "inline")
             print(f"  func {fn:20s} -> {fn_passes}")
             subprocess.run(
                 [tools["opt"], f"-passes={fn_passes}", str(fn_ll), "-S", "-o", str(fn_opt_ll)],
@@ -136,7 +139,12 @@ def optimize_per_function(src_path: Path, runs: int = 10, timeout: float = 30.0,
 
         exe_name = f"{src_path.stem}.exe" if os.name == "nt" else src_path.stem
         exe_path = tmp / exe_name
-        link_cmd = [tools["clang"], str(linked_ll)]
+        link_cmd = [tools["clang"], "-O3", "-Xclang", "-disable-llvm-passes"]
+        if os.name != "nt":
+            link_cmd.append("-march=native")
+        else:
+            link_cmd.append("-march=native")
+        link_cmd.append(str(linked_ll))
         if os.name != "nt":
             link_cmd.append("-lm")
         link_cmd.extend(["-o", str(exe_path)])

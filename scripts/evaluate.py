@@ -128,7 +128,8 @@ def evaluate_predictions(
                 )
                 bench.append_run_row(res)
                 return res
-            except (subprocess.SubprocessError, OSError):
+            except (subprocess.SubprocessError, OSError) as exc:
+                print(f"  [warn] {prog} failed with passes={passes_str}: {exc}", file=sys.stderr)
                 return {"runtime": np.nan, "size": np.nan, "compile_time": np.nan, "correct": False}
 
         v1_res = run_or_lookup(v1_passes)

@@ -52,54 +52,60 @@ FEATURE_COLS = [
 
 def predict_v1_rules(row: Dict[str, float]) -> str:
     """
-    Rule-based pass selector (Step 8 v1):
-      - loops high -> loop-simplify, lcssa, licm, loop-rotate, indvars, loop-unroll, loop-vectorize
-      - memory ratio high -> sroa, gvn, licm
-      - calls high -> inline first
-      - small/other -> -O1-like pipeline (sroa, instcombine, simplifycfg, early-cse, dce)
+    Rule-based pass selector (Step 8 v1) built on top of O1 canonicalization:
+      - deep loop nests (depth >= 3 or loops >= 10) -> loop-interchange + unroll-and-jam + fusion + vectorize
+      - 2D / memory-bound loops -> loop-interchange + loop-load-elim + licm + vectorize
+      - small / branchy -> lightweight O1 + cleanup (avoids unroll regressions)
     """
     loops = float(row["loop_count"])
     depth = float(row["max_loop_depth"])
     arith_mem_ratio = float(row["arith_mem_ratio"])
-    call_ratio = float(row["call_ratio"])
-    calls = float(row["calls"])
     inst = float(row["instruction_count"])
 
-    passes: List[str] = ["mem2reg", "sroa"]
-
-    # Calls high -> inline early so downstream passes see larger bodies
-    if calls >= 5 or call_ratio >= 0.03:
-        passes.insert(0, "inline")
-
-    # Memory heavy (low arith/mem ratio) -> memory scalarization + redundancy elimination
-    if arith_mem_ratio < 0.85:
-        passes.extend(["sroa", "early-cse", "gvn", "licm"])
-
-    # Loop-heavy kernels -> loop canonicalization + unroll/vectorize
-    if loops >= 4 or depth >= 2:
-        passes.extend([
+    if inst < 150 and depth < 3:
+        tail = ["early-cse", "reassociate", "instcombine", "simplifycfg", "dce"]
+    elif depth >= 3 or loops >= 10:
+        tail = [
             "loop-simplify",
             "lcssa",
-            "loop-rotate",
-            "licm",
+            "loop-interchange",
+            "loop-unroll-and-jam",
+            "loop-fusion",
+            "loop-mssa(licm)",
             "indvars",
-            "loop-unroll",
             "loop-vectorize",
             "slp-vectorizer",
-        ])
-
-    # Small / fallback -> -O1-like cleanup
-    if inst < 120 or len(passes) <= 2:
-        passes.extend(["instcombine", "simplifycfg", "early-cse", "reassociate", "dce"])
+            "loop-unroll",
+            "instcombine",
+            "simplifycfg",
+            "gvn",
+            "dce",
+        ]
+    elif arith_mem_ratio < 0.45:
+        tail = [
+            "loop-simplify",
+            "lcssa",
+            "loop-interchange",
+            "loop-load-elim",
+            "loop-mssa(licm)",
+            "loop-vectorize",
+            "slp-vectorizer",
+            "instcombine",
+            "simplifycfg",
+            "dce",
+        ]
     else:
-        passes.extend(["instcombine", "simplifycfg", "dce"])
+        tail = [
+            "loop-simplify",
+            "lcssa",
+            "loop-mssa(licm)",
+            "loop-vectorize",
+            "instcombine",
+            "simplifycfg",
+            "dce",
+        ]
 
-    # Deduplicate adjacent identical passes while preserving order
-    deduped: List[str] = []
-    for p in passes:
-        if not deduped or deduped[-1] != p:
-            deduped.append(p)
-    return ",".join(deduped)
+    return f"default<O1>,function({','.join(tail)})"
 
 
 def predict_v2_loocv(
