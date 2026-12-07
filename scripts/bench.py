@@ -1,0 +1,399 @@
+#!/usr/bin/env python3
+"""
+Benchmark harness for LLVM pass-sequence evaluation (Steps 2, 4, and 5).
+
+Usage examples:
+  python scripts/bench.py --program bench/mm.c --passes "sroa,licm,loop-unroll"
+  python scripts/bench.py --baselines
+  python scripts/bench.py --program bench/mm.c --print-o2-pipeline
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import ctypes
+import math
+import os
+import platform
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+BENCH_DIR = ROOT_DIR / "bench"
+RESULTS_DIR = ROOT_DIR / "results"
+RUNS_CSV = RESULTS_DIR / "runs.csv"
+CSV_COLUMNS = ["program", "passes", "runtime", "size", "compile_time", "correct"]
+
+BASELINES = ["-O0", "-O1", "-O2", "-O3", "-Os"]
+
+
+def check_toolchain() -> Tuple[str, str]:
+    """Verify clang and opt exist in PATH and return their paths."""
+    clang_path = shutil.which("clang")
+    opt_path = shutil.which("opt")
+    if not clang_path or not opt_path:
+        missing = [name for name, p in [("clang", clang_path), ("opt", opt_path)] if not p]
+        raise RuntimeError(
+            f"Missing required LLVM tools in PATH: {', '.join(missing)}. "
+            "Install clang and llvm (in WSL/Ubuntu: sudo apt install -y clang llvm) "
+            "and ensure opt is on PATH."
+        )
+    return clang_path, opt_path
+
+
+def discover_benchmarks(bench_dir: Path = BENCH_DIR) -> List[Path]:
+    """Return sorted list of .c benchmark files."""
+    if not bench_dir.exists():
+        return []
+    return sorted(bench_dir.glob("*.c"))
+
+
+def parse_checksum(stdout: str) -> str:
+    """Extract checksum token from program stdout."""
+    for line in stdout.splitlines():
+        line = line.strip()
+        if line.startswith("CHECKSUM:"):
+            return line.split(":", 1)[1].strip()
+    return stdout.strip()
+
+
+def checksums_match(observed: str, expected: str, rel_tol: float = 1e-4, abs_tol: float = 1e-6) -> bool:
+    """Compare observed checksum against -O0 reference (exact or float-tolerant)."""
+    if not observed or not expected:
+        return False
+    if observed == expected:
+        return True
+    try:
+        obs_val = float(observed)
+        exp_val = float(expected)
+        return math.isclose(obs_val, exp_val, rel_tol=rel_tol, abs_tol=abs_tol)
+    except ValueError:
+        return False
+
+
+def _run_pinned(cmd: List[str], timeout: float, cpu_core: int = 2) -> Tuple[float, str]:
+    """Execute a binary pinned to a CPU core (taskset on Linux, affinity mask on Windows)."""
+    run_cmd = list(cmd)
+    if platform.system() == "Linux" and shutil.which("taskset"):
+        run_cmd = ["taskset", "-c", str(cpu_core)] + run_cmd
+        start = time.perf_counter()
+        proc = subprocess.run(
+            run_cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=True,
+        )
+        return time.perf_counter() - start, proc.stdout
+
+    if platform.system() == "Windows":
+        start = time.perf_counter()
+        proc = subprocess.Popen(
+            run_cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            # Pin process to 1 << cpu_core via Win32 SetProcessAffinityMask
+            mask = 1 << cpu_core
+            ctypes.windll.kernel32.SetProcessAffinityMask(int(proc._handle), ctypes.c_size_t(mask))
+        except Exception:
+            pass
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+            raise
+        elapsed = time.perf_counter() - start
+        if proc.returncode != 0:
+            raise subprocess.CalledProcessError(proc.returncode, run_cmd, output=stdout, stderr=stderr)
+        return elapsed, stdout
+
+    start = time.perf_counter()
+    proc = subprocess.run(
+        run_cmd,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=True,
+    )
+    return time.perf_counter() - start, proc.stdout
+
+
+def compile_to_ir(src_path: Path, ll_path: Path, clang_path: str = "clang", timeout: float = 60.0) -> float:
+    """Compile C source to unoptimized LLVM IR with -disable-O0-optnone."""
+    cmd = [
+        clang_path,
+        "-O0",
+        "-Xclang",
+        "-disable-O0-optnone",
+        "-S",
+        "-emit-llvm",
+        str(src_path),
+        "-o",
+        str(ll_path),
+    ]
+    start = time.perf_counter()
+    subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=True)
+    return time.perf_counter() - start
+
+
+def compile_baseline(
+    src_path: Path,
+    opt_flag: str,
+    exe_path: Path,
+    clang_path: str = "clang",
+    timeout: float = 60.0,
+) -> float:
+    """Compile C source directly with a standard optimization flag (-O0..-Os)."""
+    cmd = [clang_path, opt_flag, str(src_path)]
+    if os.name != "nt":
+        cmd.append("-lm")
+    cmd.extend(["-o", str(exe_path)])
+    start = time.perf_counter()
+    subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=True)
+    return time.perf_counter() - start
+
+
+def run_opt_and_compile(
+    ll_path: Path,
+    passes: str,
+    opt_ll_path: Path,
+    exe_path: Path,
+    clang_path: str = "clang",
+    opt_path: str = "opt",
+    timeout: float = 60.0,
+) -> float:
+    """Run opt -passes=<passes> on IR and compile the optimized IR to an executable."""
+    opt_cmd = [opt_path, f"-passes={passes}", str(ll_path), "-S", "-o", str(opt_ll_path)]
+    clang_cmd = [clang_path, str(opt_ll_path)]
+    if os.name != "nt":
+        clang_cmd.append("-lm")
+    clang_cmd.extend(["-o", str(exe_path)])
+
+    start = time.perf_counter()
+    subprocess.run(opt_cmd, capture_output=True, text=True, timeout=timeout, check=True)
+    subprocess.run(clang_cmd, capture_output=True, text=True, timeout=timeout, check=True)
+    return time.perf_counter() - start
+
+
+def time_executable(
+    exe_path: Path,
+    runs: int = 10,
+    timeout: float = 30.0,
+    cpu_core: int = 2,
+) -> Tuple[float, str]:
+    """Run executable `runs` times and return (median_runtime_s, checksum)."""
+    timings: List[float] = []
+    checksum = ""
+    for _ in range(runs):
+        elapsed, stdout = _run_pinned([str(exe_path)], timeout=timeout, cpu_core=cpu_core)
+        timings.append(elapsed)
+        checksum = parse_checksum(stdout)
+    return statistics.median(timings), checksum
+
+
+def get_o0_reference(
+    src_path: Path,
+    clang_path: str = "clang",
+    timeout: float = 30.0,
+    cpu_core: int = 2,
+) -> Tuple[str, float, int, float]:
+    """Compile and run -O0 reference once to obtain (checksum, runtime, size, compile_time)."""
+    with tempfile.TemporaryDirectory(prefix="llvm_o0_") as tmpdir:
+        exe_path = Path(tmpdir) / (src_path.stem + ("_o0.exe" if os.name == "nt" else "_o0"))
+        compile_time = compile_baseline(src_path, "-O0", exe_path, clang_path=clang_path, timeout=timeout)
+        size = os.path.getsize(exe_path)
+        runtime, stdout = _run_pinned([str(exe_path)], timeout=timeout, cpu_core=cpu_core)
+        return parse_checksum(stdout), runtime, size, compile_time
+
+
+def benchmark_config(
+    src_path: Path,
+    passes_or_flag: str,
+    ref_checksum: str,
+    runs: int = 10,
+    timeout: float = 30.0,
+    cpu_core: int = 2,
+    ll_path: Optional[Path] = None,
+    clang_path: str = "clang",
+    opt_path: str = "opt",
+) -> Dict[str, object]:
+    """
+    Evaluate either a baseline flag (e.g. '-O2') or an opt pass list (e.g. 'sroa,licm')
+    on `src_path`, returning a dict matching CSV_COLUMNS.
+    """
+    prog_name = src_path.stem
+    is_baseline = passes_or_flag in BASELINES
+
+    with tempfile.TemporaryDirectory(prefix="llvm_bench_") as tmpdir:
+        tmp = Path(tmpdir)
+        exe_name = f"{prog_name}.exe" if os.name == "nt" else prog_name
+        exe_path = tmp / exe_name
+
+        if is_baseline:
+            compile_time = compile_baseline(
+                src_path, passes_or_flag, exe_path, clang_path=clang_path, timeout=max(60.0, timeout)
+            )
+        else:
+            ir_compile_time = 0.0
+            if ll_path is None:
+                ll_path = tmp / f"{prog_name}.ll"
+                ir_compile_time = compile_to_ir(src_path, ll_path, clang_path=clang_path, timeout=max(60.0, timeout))
+            opt_ll_path = tmp / f"{prog_name}_opt.ll"
+            opt_compile_time = run_opt_and_compile(
+                ll_path,
+                passes_or_flag,
+                opt_ll_path,
+                exe_path,
+                clang_path=clang_path,
+                opt_path=opt_path,
+                timeout=max(60.0, timeout),
+            )
+            compile_time = ir_compile_time + opt_compile_time
+
+        size = os.path.getsize(exe_path)
+        median_rt, checksum = time_executable(exe_path, runs=runs, timeout=timeout, cpu_core=cpu_core)
+        correct = checksums_match(checksum, ref_checksum)
+
+    return {
+        "program": prog_name,
+        "passes": passes_or_flag,
+        "runtime": round(median_rt, 6),
+        "size": size,
+        "compile_time": round(compile_time, 6),
+        "correct": bool(correct),
+    }
+
+
+def append_run_row(row: Dict[str, object], csv_path: Path = RUNS_CSV) -> None:
+    """Append a single benchmark result row to CSV, writing header if needed."""
+    csv_path.parent.mkdir(parents=True, exist_ok=True)
+    write_header = not csv_path.exists() or csv_path.stat().st_size == 0
+    with csv_path.open("a", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=CSV_COLUMNS)
+        if write_header:
+            writer.writeheader()
+        writer.writerow({k: row[k] for k in CSV_COLUMNS})
+
+
+def run_baselines(
+    programs: List[Path],
+    runs: int = 10,
+    timeout: float = 30.0,
+    cpu_core: int = 2,
+    csv_path: Path = RUNS_CSV,
+) -> List[Dict[str, object]]:
+    """Run -O0, -O1, -O2, -O3, -Os across all benchmark programs (Step 5)."""
+    clang_path, opt_path = check_toolchain()
+    results: List[Dict[str, object]] = []
+
+    for src_path in programs:
+        print(f"[baseline] Computing -O0 reference for {src_path.name}...")
+        ref_checksum, _, _, _ = get_o0_reference(src_path, clang_path=clang_path, timeout=timeout, cpu_core=cpu_core)
+
+        for flag in BASELINES:
+            try:
+                row = benchmark_config(
+                    src_path=src_path,
+                    passes_or_flag=flag,
+                    ref_checksum=ref_checksum,
+                    runs=runs,
+                    timeout=timeout,
+                    cpu_core=cpu_core,
+                    clang_path=clang_path,
+                    opt_path=opt_path,
+                )
+                append_run_row(row, csv_path=csv_path)
+                results.append(row)
+                print(
+                    f"  {row['program']:12s} {flag:4s} -> "
+                    f"rt={row['runtime']:.4f}s size={row['size']}B "
+                    f"ct={row['compile_time']:.3f}s ok={row['correct']}"
+                )
+            except (subprocess.SubprocessError, OSError) as exc:
+                print(f"  [ERROR] {src_path.stem} {flag}: {exc}", file=sys.stderr)
+    return results
+
+
+def print_o2_pipeline(src_path: Path) -> None:
+    """Print the passes run by opt -O2 on a given C program (Step 2)."""
+    clang_path, opt_path = check_toolchain()
+    with tempfile.TemporaryDirectory(prefix="llvm_pipe_") as tmpdir:
+        ll_path = Path(tmpdir) / f"{src_path.stem}.ll"
+        compile_to_ir(src_path, ll_path, clang_path=clang_path)
+        proc = subprocess.run(
+            [opt_path, "-O2", "-print-pipeline-passes", str(ll_path), "-disable-output"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        print(proc.stdout.strip() or proc.stderr.strip())
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="LLVM pass-sequence benchmark harness")
+    parser.add_argument("--program", type=Path, help="Path to C benchmark file (e.g. bench/mm.c)")
+    parser.add_argument("--passes", type=str, help="Comma-separated opt pass list or baseline flag (-O2)")
+    parser.add_argument("--baselines", action="store_true", help="Run -O0,-O1,-O2,-O3,-Os on all bench/*.c")
+    parser.add_argument("--print-o2-pipeline", action="store_true", help="Print opt -O2 pass pipeline for --program")
+    parser.add_argument("--runs", type=int, default=10, help="Number of executions per median (default: 10)")
+    parser.add_argument("--timeout", type=float, default=30.0, help="Timeout per run in seconds (default: 30)")
+    parser.add_argument("--cpu", type=int, default=2, help="CPU core for taskset pinning (default: 2)")
+    parser.add_argument("--output", type=Path, default=RUNS_CSV, help="Output CSV path (default: results/runs.csv)")
+    args = parser.parse_args()
+
+    try:
+        if args.print_o2_pipeline:
+            if not args.program:
+                parser.error("--print-o2-pipeline requires --program")
+            print_o2_pipeline(args.program)
+            return 0
+
+        if args.baselines:
+            programs = discover_benchmarks()
+            if not programs:
+                print(f"No .c files found in {BENCH_DIR}", file=sys.stderr)
+                return 1
+            run_baselines(programs, runs=args.runs, timeout=args.timeout, cpu_core=args.cpu, csv_path=args.output)
+            return 0
+
+        if not args.program or not args.passes:
+            parser.error("Provide either --baselines or both --program and --passes")
+
+        clang_path, opt_path = check_toolchain()
+        ref_checksum, _, _, _ = get_o0_reference(
+            args.program, clang_path=clang_path, timeout=args.timeout, cpu_core=args.cpu
+        )
+        row = benchmark_config(
+            src_path=args.program,
+            passes_or_flag=args.passes,
+            ref_checksum=ref_checksum,
+            runs=args.runs,
+            timeout=args.timeout,
+            cpu_core=args.cpu,
+            clang_path=clang_path,
+            opt_path=opt_path,
+        )
+        append_run_row(row, csv_path=args.output)
+        print(row)
+        return 0
+    except RuntimeError as exc:
+        print(f"[TOOLCHAIN ERROR] {exc}", file=sys.stderr)
+        return 2
+    except subprocess.SubprocessError as exc:
+        print(f"[EXECUTION ERROR] {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
