@@ -81,8 +81,10 @@ def checksums_match(observed: str, expected: str, rel_tol: float = 1e-4, abs_tol
 def _run_pinned(cmd: List[str], timeout: float, cpu_core: int = 2) -> Tuple[float, str]:
     """Execute a binary pinned to a CPU core (taskset on Linux, affinity mask on Windows)."""
     run_cmd = list(cmd)
+    n_cpus = os.cpu_count() or 1
+    safe_core = max(0, min(cpu_core, n_cpus - 1))
     if platform.system() == "Linux" and shutil.which("taskset"):
-        run_cmd = ["taskset", "-c", str(cpu_core)] + run_cmd
+        run_cmd = ["taskset", "-c", str(safe_core)] + run_cmd
         start = time.perf_counter()
         proc = subprocess.run(
             run_cmd,
@@ -102,8 +104,8 @@ def _run_pinned(cmd: List[str], timeout: float, cpu_core: int = 2) -> Tuple[floa
             text=True,
         )
         try:
-            # Pin process to 1 << cpu_core via Win32 SetProcessAffinityMask
-            mask = 1 << cpu_core
+            # Pin process to 1 << safe_core via Win32 SetProcessAffinityMask
+            mask = 1 << safe_core
             ctypes.windll.kernel32.SetProcessAffinityMask(int(proc._handle), ctypes.c_size_t(mask))
         except Exception:
             pass
