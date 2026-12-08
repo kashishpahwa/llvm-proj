@@ -50,6 +50,8 @@ def validate_all(
     cpu_core: int = 2,
     seed: int = 42,
     programs_filter: Optional[List[str]] = None,
+    bench_dir: Path = bench.BENCH_DIR,
+    ref_flag: str = "-O0",
     best_csv: Path = search_mod.BEST_CSV,
     predictions_csv: Path = engine_mod.PREDICTIONS_CSV,
     only_search: bool = False,
@@ -87,13 +89,13 @@ def validate_all(
             or best_info.get("family")
             or bench.get_kernel_family(prog)
         )
-        src_path = bench.BENCH_DIR / f"{prog}.c"
+        src_path = bench_dir / f"{prog}.c"
         if not src_path.exists():
             print(f"  [skip] Missing source file {src_path}", file=sys.stderr)
             continue
 
-        ref_chk, _, _, _ = bench.get_o0_reference(
-            src_path, clang_path=clang_path, timeout=timeout, cpu_core=cpu_core
+        ref_chk, _, _, _ = bench.get_reference(
+            src_path, opt_flag=ref_flag, clang_path=clang_path, timeout=timeout, cpu_core=cpu_core
         )
 
         search_passes = str(best_info.get("best_passes", "") or "")
@@ -232,6 +234,8 @@ def main() -> int:
         nargs="+",
         help="Optional subset of benchmark names (e.g. --programs mvt_800 mvt_row mvt gemm_256 mm_ikj jacobi_2d)",
     )
+    parser.add_argument("--bench-dir", type=Path, default=bench.BENCH_DIR, help="Directory containing .c benchmarks")
+    parser.add_argument("--ref-flag", type=str, default="-O0", help="Reference flag for output check (-O0 or -O2)")
     parser.add_argument("--best", type=Path, default=search_mod.BEST_CSV, help="Path to best.csv")
     parser.add_argument("--predictions", type=Path, default=engine_mod.PREDICTIONS_CSV, help="Path to predictions.csv")
     parser.add_argument("--only-search", action="store_true", help="Only validate -O2, -O3, and search (skip v1/v2)")
@@ -245,6 +249,8 @@ def main() -> int:
             cpu_core=args.cpu,
             seed=args.seed,
             programs_filter=args.programs,
+            bench_dir=args.bench_dir,
+            ref_flag=args.ref_flag,
             best_csv=args.best,
             predictions_csv=args.predictions,
             only_search=args.only_search,

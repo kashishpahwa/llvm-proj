@@ -275,6 +275,8 @@ def search_program(
     debug_errors: bool = False,
     clang_path: str = "clang",
     opt_path: str = "opt",
+    ref_flag: str = "-O0",
+    runs_csv: Path = bench.RUNS_CSV,
 ) -> Dict[str, object]:
     """Run -O2 seeded mutations + random/greedy search + interleaved gate on a single benchmark."""
     rng = random.Random(seed)
@@ -282,8 +284,8 @@ def search_program(
     family = bench.get_kernel_family(prog_name)
     print(f"\n[search] === {prog_name} (family={family}, target={target}, trials={n_trials}) ===")
 
-    ref_checksum, _, _, _ = bench.get_o0_reference(
-        src_path, clang_path=clang_path, timeout=timeout, cpu_core=cpu_core
+    ref_checksum, _, _, _ = bench.get_reference(
+        src_path, opt_flag=ref_flag, clang_path=clang_path, timeout=timeout, cpu_core=cpu_core
     )
 
     best_passes = "default<O2>"
@@ -464,7 +466,7 @@ def search_program(
             "size": cand_size,
             "compile_time": round(cand_ct, 6),
             "correct": True,
-        })
+        }, csv_path=runs_csv)
 
     return {
         "program": prog_name,
@@ -508,6 +510,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="-O2 seeded + random/greedy LLVM pass search")
     parser.add_argument("--program", type=Path, help="Optional single benchmark .c file")
     parser.add_argument("--programs", nargs="+", help="Optional list of benchmark names (e.g. mvt_800 mm_ikj)")
+    parser.add_argument("--bench-dir", type=Path, default=bench.BENCH_DIR, help="Directory containing .c benchmarks")
+    parser.add_argument("--ref-flag", type=str, default="-O0", help="Reference flag for output check (-O0 or -O2)")
+    parser.add_argument("--runs-csv", type=Path, default=bench.RUNS_CSV, help="Runs CSV log path")
     parser.add_argument("--trials", type=int, default=40, help="Randomized trials per program on top of -O2 seeds")
     parser.add_argument("--min-len", type=int, default=6, help="Minimum custom pass sequence length")
     parser.add_argument("--max-len", type=int, default=12, help="Maximum custom pass sequence length")
@@ -531,9 +536,9 @@ def main() -> int:
     if args.program:
         programs = [args.program]
     elif args.programs:
-        programs = [bench.BENCH_DIR / f"{p.removesuffix('.c')}.c" for p in args.programs]
+        programs = [args.bench_dir / f"{p.removesuffix('.c')}.c" for p in args.programs]
     else:
-        programs = bench.discover_benchmarks()
+        programs = bench.discover_benchmarks(args.bench_dir)
     if not programs:
         print("No benchmarks found.", file=sys.stderr)
         return 1
@@ -556,6 +561,8 @@ def main() -> int:
             debug_errors=args.debug_errors,
             clang_path=clang_path,
             opt_path=opt_path,
+            ref_flag=args.ref_flag,
+            runs_csv=args.runs_csv,
         )
         rows.append(res)
         write_best_csv(rows, csv_path=args.output, merge_existing=merge_existing)

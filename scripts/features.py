@@ -235,6 +235,7 @@ def write_features_csv(rows: List[Dict[str, object]], csv_path: Path = FEATURES_
 def main() -> int:
     parser = argparse.ArgumentParser(description="Extract static LLVM IR features for benchmarks")
     parser.add_argument("--program", type=Path, help="Optional single .c file")
+    parser.add_argument("--bench-dir", type=Path, default=bench.BENCH_DIR, help="Directory containing .c benchmarks")
     parser.add_argument("--output", type=Path, default=FEATURES_CSV, help="Output CSV path")
     args = parser.parse_args()
 
@@ -244,7 +245,7 @@ def main() -> int:
         print(f"[TOOLCHAIN ERROR] {exc}", file=sys.stderr)
         return 2
 
-    programs = [args.program] if args.program else bench.discover_benchmarks()
+    programs = [args.program] if args.program else bench.discover_benchmarks(args.bench_dir)
     if not programs:
         print("No benchmarks found.", file=sys.stderr)
         return 1

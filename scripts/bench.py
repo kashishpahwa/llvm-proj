@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import csv
 import ctypes
+import hashlib
 import math
 import os
 import platform
@@ -130,21 +131,29 @@ def get_text_size(exe_path: Path) -> int:
     return os.path.getsize(exe_path)
 
 
-def parse_checksum(stdout: str) -> str:
-    """Extract checksum token from program stdout."""
-    for line in stdout.splitlines():
-        line = line.strip()
-        if line.startswith("CHECKSUM:"):
-            return line.split(":", 1)[1].strip()
-    return stdout.strip()
+def parse_checksum(output: str) -> str:
+    """
+    Extract CHECKSUM token from program output if present; otherwise return a
+    deterministic SHA-256 digest of stdout+stderr (for PolyBench DUMP_ARRAYS).
+    """
+    for line in output.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("CHECKSUM:"):
+            return stripped.split(":", 1)[1].strip()
+    cleaned = output.strip()
+    if not cleaned:
+        return ""
+    return "sha256:" + hashlib.sha256(cleaned.encode("utf-8", errors="replace")).hexdigest()
 
 
 def checksums_match(observed: str, expected: str, rel_tol: float = 1e-5, abs_tol: float = 1e-6) -> bool:
-    """Compare observed checksum against -O0 reference (exact or float-tolerant)."""
+    """Compare observed checksum/digest against reference (exact match for digests/ints, float-tolerant for scalar CHECKSUM)."""
     if not observed or not expected:
         return False
     if observed == expected:
         return True
+    if observed.startswith("sha256:") or expected.startswith("sha256:"):
+        return False
     try:
         obs_val = float(observed)
         exp_val = float(expected)
@@ -153,8 +162,15 @@ def checksums_match(observed: str, expected: str, rel_tol: float = 1e-5, abs_tol
         return False
 
 
+def _combine_output(stdout: str, stderr: str) -> str:
+    """Combine stdout and stderr into one deterministic output string."""
+    if stdout and stderr:
+        return stdout + "\n" + stderr
+    return stdout or stderr or ""
+
+
 def _run_pinned(cmd: List[str], timeout: float, cpu_core: int = 2) -> Tuple[float, str]:
-    """Execute a binary pinned to a CPU core (taskset on Linux, affinity mask on Windows)."""
+    """Execute a binary pinned to a CPU core (taskset on Linux, affinity mask on Windows), capturing stdout+stderr."""
     run_cmd = list(cmd)
     n_cpus = os.cpu_count() or 1
     safe_core = max(0, min(cpu_core, n_cpus - 1))
@@ -168,7 +184,7 @@ def _run_pinned(cmd: List[str], timeout: float, cpu_core: int = 2) -> Tuple[floa
             timeout=timeout,
             check=True,
         )
-        return time.perf_counter() - start, proc.stdout
+        return time.perf_counter() - start, _combine_output(proc.stdout, proc.stderr)
 
     if platform.system() == "Windows":
         start = time.perf_counter()
@@ -193,7 +209,7 @@ def _run_pinned(cmd: List[str], timeout: float, cpu_core: int = 2) -> Tuple[floa
         elapsed = time.perf_counter() - start
         if proc.returncode != 0:
             raise subprocess.CalledProcessError(proc.returncode, run_cmd, output=stdout, stderr=stderr)
-        return elapsed, stdout
+        return elapsed, _combine_output(stdout, stderr)
 
     start = time.perf_counter()
     proc = subprocess.run(
@@ -203,7 +219,7 @@ def _run_pinned(cmd: List[str], timeout: float, cpu_core: int = 2) -> Tuple[floa
         timeout=timeout,
         check=True,
     )
-    return time.perf_counter() - start, proc.stdout
+    return time.perf_counter() - start, _combine_output(proc.stdout, proc.stderr)
 
 
 def compile_to_ir(
@@ -378,6 +394,22 @@ def build_executable(
         return ir_compile_time + opt_compile_time
 
 
+def get_reference(
+    src_path: Path,
+    opt_flag: str = "-O0",
+    clang_path: str = "clang",
+    timeout: float = 30.0,
+    cpu_core: int = 2,
+) -> Tuple[str, float, int, float]:
+    """Compile and run reference binary (`-O0` or `-O2`) once to obtain (digest, runtime, size, compile_time)."""
+    with tempfile.TemporaryDirectory(prefix="llvm_ref_") as tmpdir:
+        exe_path = Path(tmpdir) / (src_path.stem + ("_ref.exe" if os.name == "nt" else "_ref"))
+        compile_time = compile_baseline(src_path, opt_flag, exe_path, clang_path=clang_path, timeout=timeout)
+        size = get_text_size(exe_path)
+        runtime, output = _run_pinned([str(exe_path)], timeout=timeout, cpu_core=cpu_core)
+        return parse_checksum(output), runtime, size, compile_time
+
+
 def get_o0_reference(
     src_path: Path,
     clang_path: str = "clang",
@@ -385,12 +417,7 @@ def get_o0_reference(
     cpu_core: int = 2,
 ) -> Tuple[str, float, int, float]:
     """Compile and run -O0 reference once to obtain (checksum, runtime, size, compile_time)."""
-    with tempfile.TemporaryDirectory(prefix="llvm_o0_") as tmpdir:
-        exe_path = Path(tmpdir) / (src_path.stem + ("_o0.exe" if os.name == "nt" else "_o0"))
-        compile_time = compile_baseline(src_path, "-O0", exe_path, clang_path=clang_path, timeout=timeout)
-        size = get_text_size(exe_path)
-        runtime, stdout = _run_pinned([str(exe_path)], timeout=timeout, cpu_core=cpu_core)
-        return parse_checksum(stdout), runtime, size, compile_time
+    return get_reference(src_path, opt_flag="-O0", clang_path=clang_path, timeout=timeout, cpu_core=cpu_core)
 
 
 def benchmark_config(
@@ -453,16 +480,21 @@ def run_baselines(
     timeout: float = 30.0,
     cpu_core: int = 2,
     csv_path: Path = RUNS_CSV,
+    flags: Optional[List[str]] = None,
+    ref_flag: str = "-O0",
 ) -> List[Dict[str, object]]:
-    """Run -O0, -O1, -O2, -O3, -Os across all benchmark programs (Step 5)."""
+    """Run baseline optimization flags across all benchmark programs (Step 5)."""
     clang_path, opt_path = check_toolchain()
     results: List[Dict[str, object]] = []
+    use_flags = flags or BASELINES
 
     for src_path in programs:
-        print(f"[baseline] Computing -O0 reference for {src_path.name}...")
-        ref_checksum, _, _, _ = get_o0_reference(src_path, clang_path=clang_path, timeout=timeout, cpu_core=cpu_core)
+        print(f"[baseline] Computing {ref_flag} reference for {src_path.name}...")
+        ref_checksum, _, _, _ = get_reference(
+            src_path, opt_flag=ref_flag, clang_path=clang_path, timeout=timeout, cpu_core=cpu_core
+        )
 
-        for flag in BASELINES:
+        for flag in use_flags:
             try:
                 row = benchmark_config(
                     src_path=src_path,
@@ -477,7 +509,7 @@ def run_baselines(
                 append_run_row(row, csv_path=csv_path)
                 results.append(row)
                 print(
-                    f"  {row['program']:12s} {flag:4s} -> "
+                    f"  {row['program']:15s} {flag:4s} -> "
                     f"rt={row['runtime']:.4f}s size={row['size']}B "
                     f"ct={row['compile_time']:.3f}s ok={row['correct']}"
                 )
@@ -498,8 +530,11 @@ def print_o2_pipeline(src_path: Path) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description="LLVM pass-sequence benchmark harness")
     parser.add_argument("--program", type=Path, help="Path to C benchmark file (e.g. bench/mm.c)")
+    parser.add_argument("--bench-dir", type=Path, default=BENCH_DIR, help="Directory containing .c benchmarks")
     parser.add_argument("--passes", type=str, help="Comma-separated opt pass list or baseline flag (-O2)")
-    parser.add_argument("--baselines", action="store_true", help="Run -O0,-O1,-O2,-O3,-Os on all bench/*.c")
+    parser.add_argument("--baselines", action="store_true", help="Run baseline flags on all benchmarks in --bench-dir")
+    parser.add_argument("--flags", nargs="+", default=BASELINES, help="Baseline flags to run (default: -O0 -O1 -O2 -O3 -Os)")
+    parser.add_argument("--ref-flag", type=str, default="-O0", help="Reference flag for output check (-O0 or -O2)")
     parser.add_argument("--print-o2-pipeline", action="store_true", help="Print opt -O2 pass pipeline for --program")
     parser.add_argument("--runs", type=int, default=10, help="Number of executions per median (default: 10)")
     parser.add_argument("--timeout", type=float, default=30.0, help="Timeout per run in seconds (default: 30)")
@@ -515,19 +550,27 @@ def main() -> int:
             return 0
 
         if args.baselines:
-            programs = discover_benchmarks()
+            programs = discover_benchmarks(args.bench_dir)
             if not programs:
-                print(f"No .c files found in {BENCH_DIR}", file=sys.stderr)
+                print(f"No .c files found in {args.bench_dir}", file=sys.stderr)
                 return 1
-            run_baselines(programs, runs=args.runs, timeout=args.timeout, cpu_core=args.cpu, csv_path=args.output)
+            run_baselines(
+                programs,
+                runs=args.runs,
+                timeout=args.timeout,
+                cpu_core=args.cpu,
+                csv_path=args.output,
+                flags=args.flags,
+                ref_flag=args.ref_flag,
+            )
             return 0
 
         if not args.program or not args.passes:
             parser.error("Provide either --baselines or both --program and --passes")
 
         clang_path, opt_path = check_toolchain()
-        ref_checksum, _, _, _ = get_o0_reference(
-            args.program, clang_path=clang_path, timeout=args.timeout, cpu_core=args.cpu
+        ref_checksum, _, _, _ = get_reference(
+            args.program, opt_flag=args.ref_flag, clang_path=clang_path, timeout=args.timeout, cpu_core=args.cpu
         )
         row = benchmark_config(
             src_path=args.program,

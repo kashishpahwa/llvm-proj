@@ -207,30 +207,38 @@ def main() -> int:
     parser.add_argument("--timeout", type=float, default=30.0, help="Timeout per execution")
     parser.add_argument("--cpu", type=int, default=2, help="CPU core for affinity pinning")
     parser.add_argument("--win-tol", type=float, default=TIE_TOL, help="Tie tolerance band (default: 0.05 = +/-5%)")
+    parser.add_argument("--validated", type=Path, default=validate_mod.VALIDATED_CSV, help="Path to validated.csv")
+    parser.add_argument("--output-dir", type=Path, default=bench.RESULTS_DIR, help="Output directory for CSVs and charts")
     parser.add_argument("--revalidate", action="store_true", help="Force re-running interleaved validate.py")
-    parser.add_argument("--skip-exec", action="store_true", help="Only read existing results/validated.csv")
+    parser.add_argument("--skip-exec", action="store_true", help="Only read existing validated.csv")
     args = parser.parse_args()
 
-    if args.revalidate or (not validate_mod.VALIDATED_CSV.exists() and not args.skip_exec):
+    validated_csv = args.validated
+    out_dir = args.output_dir
+    out_dir.mkdir(parents=True, exist_ok=True)
+    eval_csv = out_dir / "eval_summary.csv"
+    family_csv = out_dir / "eval_by_family.csv"
+
+    if args.revalidate or (not validated_csv.exists() and not args.skip_exec):
         if not engine_mod.PREDICTIONS_CSV.exists():
             print(f"Missing {engine_mod.PREDICTIONS_CSV}. Run `python scripts/engine.py` first.", file=sys.stderr)
             return 1
         try:
-            validate_mod.validate_all(runs=args.runs, timeout=args.timeout, cpu_core=args.cpu)
+            validate_mod.validate_all(runs=args.runs, timeout=args.timeout, cpu_core=args.cpu, output_csv=validated_csv)
         except RuntimeError as exc:
             print(f"[TOOLCHAIN ERROR] {exc}", file=sys.stderr)
             return 2
 
-    if not validate_mod.VALIDATED_CSV.exists():
-        print(f"Missing {validate_mod.VALIDATED_CSV}. Run `python scripts/validate.py` first.", file=sys.stderr)
+    if not validated_csv.exists():
+        print(f"Missing {validated_csv}. Run `python scripts/validate.py` first.", file=sys.stderr)
         return 1
 
-    df = pd.read_csv(validate_mod.VALIDATED_CSV)
+    df = pd.read_csv(validated_csv)
     df = add_wtl_columns(df, tol=args.win_tol)
     fam_df = compute_family_summary(df)
 
-    df.to_csv(EVAL_CSV, index=False)
-    fam_df.to_csv(FAMILY_CSV, index=False)
+    df.to_csv(eval_csv, index=False)
+    fam_df.to_csv(family_csv, index=False)
 
     cols = [
         c for c in [
@@ -264,8 +272,8 @@ def main() -> int:
     print(f"\nWins / Ties / Losses (+/-{int(args.win_tol * 100)}% tie band):")
     print_wtl_summary(df)
 
-    charts = plot_charts(df, fam_df)
-    print(f"\nSaved {EVAL_CSV} and {FAMILY_CSV}")
+    charts = plot_charts(df, fam_df, out_dir=out_dir)
+    print(f"\nSaved {eval_csv} and {family_csv}")
     for c in charts:
         print(f"Saved chart: {c}")
     return 0
