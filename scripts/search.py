@@ -484,19 +484,29 @@ def search_program(
     }
 
 
-def write_best_csv(rows: List[Dict[str, object]], csv_path: Path = BEST_CSV) -> None:
-    """Write best sequences table to results/best.csv."""
+def write_best_csv(rows: List[Dict[str, object]], csv_path: Path = BEST_CSV, merge_existing: bool = False) -> None:
+    """Write best sequences table to results/best.csv (optionally upserting by program)."""
     csv_path.parent.mkdir(parents=True, exist_ok=True)
+    final_rows = list(rows)
+    if merge_existing and csv_path.exists():
+        import pandas as pd
+        existing = pd.read_csv(csv_path).to_dict(orient="records")
+        new_by_prog = {str(r["program"]): r for r in rows}
+        merged = [r for r in existing if str(r.get("program")) not in new_by_prog]
+        merged.extend(rows)
+        final_rows = merged
+
     with csv_path.open("w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=BEST_COLUMNS)
         writer.writeheader()
-        for r in rows:
-            writer.writerow({k: r[k] for k in BEST_COLUMNS})
+        for r in final_rows:
+            writer.writerow({k: r.get(k, "") for k in BEST_COLUMNS})
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="-O2 seeded + random/greedy LLVM pass search")
     parser.add_argument("--program", type=Path, help="Optional single benchmark .c file")
+    parser.add_argument("--programs", nargs="+", help="Optional list of benchmark names (e.g. mvt_800 mm_ikj)")
     parser.add_argument("--trials", type=int, default=40, help="Randomized trials per program on top of -O2 seeds")
     parser.add_argument("--min-len", type=int, default=6, help="Minimum custom pass sequence length")
     parser.add_argument("--max-len", type=int, default=12, help="Maximum custom pass sequence length")
@@ -517,11 +527,17 @@ def main() -> int:
         print(f"[TOOLCHAIN ERROR] {exc}", file=sys.stderr)
         return 2
 
-    programs = [args.program] if args.program else bench.discover_benchmarks()
+    if args.program:
+        programs = [args.program]
+    elif args.programs:
+        programs = [bench.BENCH_DIR / f"{p.removesuffix('.c')}.c" for p in args.programs]
+    else:
+        programs = bench.discover_benchmarks()
     if not programs:
         print("No benchmarks found.", file=sys.stderr)
         return 1
 
+    merge_existing = bool(args.program or args.programs)
     rows = []
     for idx, src in enumerate(programs):
         res = search_program(
@@ -541,7 +557,7 @@ def main() -> int:
             opt_path=opt_path,
         )
         rows.append(res)
-        write_best_csv(rows, csv_path=args.output)
+        write_best_csv(rows, csv_path=args.output, merge_existing=merge_existing)
 
     beats_o3 = sum(1 for r in rows if float(r["speedup_vs_o3"]) > 1.05)
     beats_o2 = sum(1 for r in rows if float(r["speedup_vs_o2"]) > 1.05)
