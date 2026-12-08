@@ -2,22 +2,8 @@
 """
 Step 7: Static feature extraction from LLVM IR (.ll).
 
-Extracts per-program IR features:
-  - instruction_count
-  - basic_blocks
-  - branches
-  - loads
-  - stores
-  - calls
-  - loop_count
-  - max_loop_depth
-  - arith_ops
-  - mem_ops
-  - arith_mem_ratio
-  - branch_density
-  - call_ratio
-
-Uses IR text parsing + `opt -passes='print<loops>' -disable-output`.
+Extracts per-program IR features including loop depth, arithmetic/memory ratio,
+FP density, branch density, GEP/multi-dimensional array indexing density, and kernel family.
 Saves results to results/features.csv.
 """
 
@@ -41,6 +27,7 @@ import bench  # noqa: E402
 FEATURES_CSV = bench.RESULTS_DIR / "features.csv"
 FEATURE_COLUMNS = [
     "program",
+    "family",
     "functions",
     "instruction_count",
     "basic_blocks",
@@ -49,10 +36,19 @@ FEATURE_COLUMNS = [
     "stores",
     "calls",
     "arith_ops",
+    "fp_ops",
     "mem_ops",
+    "geps",
+    "multi_dim_geps",
     "loop_count",
+    "nested_loops",
     "max_loop_depth",
     "arith_mem_ratio",
+    "mem_op_ratio",
+    "fp_ratio",
+    "gep_density",
+    "multi_dim_gep_ratio",
+    "nested_loop_ratio",
     "branch_density",
     "call_ratio",
 ]
@@ -61,17 +57,20 @@ ARITH_OP_RE = re.compile(
     r"^\s*(?:%[\w.\-]+\s*=\s*)?"
     r"(?:add|sub|mul|udiv|sdiv|urem|srem|fadd|fsub|fmul|fdiv|frem|shl|lshr|ashr|and|or|xor|icmp|fcmp|fneg)\b"
 )
+FP_OP_RE = re.compile(r"^\s*(?:%[\w.\-]+\s*=\s*)?(?:fadd|fsub|fmul|fdiv|frem|fcmp|fneg)\b")
 BRANCH_RE = re.compile(r"^\s*(?:br|switch|indirectbr)\b")
 LOAD_RE = re.compile(r"^\s*(?:%[\w.\-]+\s*=\s*)?load\b")
 STORE_RE = re.compile(r"^\s*store\b")
 CALL_RE = re.compile(r"^\s*(?:%[\w.\-]+\s*=\s*)?(?:tail\s+|musttail\s+|notail\s+)?call\b")
+GEP_RE = re.compile(r"^\s*(?:%[\w.\-]+\s*=\s*)?getelementptr\b")
+MULTI_DIM_GEP_RE = re.compile(r"getelementptr\b.*\[\s*\d+\s*x\s*\[\s*\d+\s*x")
 LABEL_RE = re.compile(r"^[A-Za-z0-9_.\-$]+:\s*(?:;.*)?$")
 FUNC_DEF_RE = re.compile(r"^\s*define\b.*\{")
 LOOP_LINE_RE = re.compile(r"^(\s*)Loop at depth (\d+) containing:")
 
 
-def extract_loop_stats(ll_path: Path, opt_path: str = "opt") -> Tuple[int, int]:
-    """Run `opt -passes='print<loops>' -disable-output` and return (loop_count, max_depth)."""
+def extract_loop_stats(ll_path: Path, opt_path: str = "opt") -> Tuple[int, int, int]:
+    """Run `opt -passes='print<loops>' -disable-output` and return (loop_count, nested_loops, max_depth)."""
     proc = subprocess.run(
         [opt_path, "-passes=print<loops>", str(ll_path), "-disable-output"],
         capture_output=True,
@@ -80,19 +79,22 @@ def extract_loop_stats(ll_path: Path, opt_path: str = "opt") -> Tuple[int, int]:
     )
     output = (proc.stdout or "") + "\n" + (proc.stderr or "")
     loop_count = 0
+    nested_loops = 0
     max_depth = 0
     for line in output.splitlines():
         m = LOOP_LINE_RE.match(line)
         if m:
             loop_count += 1
             depth = int(m.group(2))
+            if depth >= 2:
+                nested_loops += 1
             if depth > max_depth:
                 max_depth = depth
-    return loop_count, max_depth
+    return loop_count, nested_loops, max_depth
 
 
 def parse_ir_features(ll_text: str) -> Dict[str, int]:
-    """Parse LLVM IR text to count instructions, blocks, branches, loads, stores, calls, and arithmetic ops."""
+    """Parse LLVM IR text to count instructions, blocks, branches, loads, stores, calls, GEPs, and arithmetic ops."""
     in_function = False
     at_func_start = False
     functions = 0
@@ -103,6 +105,9 @@ def parse_ir_features(ll_text: str) -> Dict[str, int]:
     stores = 0
     calls = 0
     arith_ops = 0
+    fp_ops = 0
+    geps = 0
+    multi_dim_geps = 0
 
     for raw_line in ll_text.splitlines():
         line = raw_line.split(";", 1)[0].rstrip()
@@ -127,11 +132,9 @@ def parse_ir_features(ll_text: str) -> Dict[str, int]:
             continue
 
         if at_func_start:
-            # Entry block has an implicit label when clang omits `entry:`
             basic_blocks += 1
             at_func_start = False
 
-        # Inside a function body: every indented non-label line is an instruction
         if raw_line.startswith("  ") or raw_line.startswith("\t"):
             instruction_count += 1
             if BRANCH_RE.match(line):
@@ -144,6 +147,12 @@ def parse_ir_features(ll_text: str) -> Dict[str, int]:
                 calls += 1
             if ARITH_OP_RE.match(line):
                 arith_ops += 1
+            if FP_OP_RE.match(line):
+                fp_ops += 1
+            if GEP_RE.match(line):
+                geps += 1
+                if MULTI_DIM_GEP_RE.search(line):
+                    multi_dim_geps += 1
 
     return {
         "functions": functions,
@@ -154,6 +163,9 @@ def parse_ir_features(ll_text: str) -> Dict[str, int]:
         "stores": stores,
         "calls": calls,
         "arith_ops": arith_ops,
+        "fp_ops": fp_ops,
+        "geps": geps,
+        "multi_dim_geps": multi_dim_geps,
     }
 
 
@@ -168,16 +180,22 @@ def extract_features_for_program(
         bench.compile_to_ir(src_path, ll_path, clang_path=clang_path)
         ll_text = ll_path.read_text(encoding="utf-8", errors="replace")
         counts = parse_ir_features(ll_text)
-        loop_count, max_loop_depth = extract_loop_stats(ll_path, opt_path=opt_path)
+        loop_count, nested_loops, max_loop_depth = extract_loop_stats(ll_path, opt_path=opt_path)
 
     mem_ops = counts["loads"] + counts["stores"]
     inst = max(1, counts["instruction_count"])
     arith_mem_ratio = counts["arith_ops"] / max(1, mem_ops)
+    mem_op_ratio = mem_ops / inst
+    fp_ratio = counts["fp_ops"] / inst
+    gep_density = counts["geps"] / inst
+    multi_dim_gep_ratio = counts["multi_dim_geps"] / max(1, counts["geps"])
+    nested_loop_ratio = nested_loops / max(1, loop_count)
     branch_density = counts["branches"] / inst
     call_ratio = counts["calls"] / inst
 
     return {
         "program": src_path.stem,
+        "family": bench.get_kernel_family(src_path.stem),
         "functions": counts["functions"],
         "instruction_count": counts["instruction_count"],
         "basic_blocks": counts["basic_blocks"],
@@ -186,10 +204,19 @@ def extract_features_for_program(
         "stores": counts["stores"],
         "calls": counts["calls"],
         "arith_ops": counts["arith_ops"],
+        "fp_ops": counts["fp_ops"],
         "mem_ops": mem_ops,
+        "geps": counts["geps"],
+        "multi_dim_geps": counts["multi_dim_geps"],
         "loop_count": loop_count,
+        "nested_loops": nested_loops,
         "max_loop_depth": max_loop_depth,
         "arith_mem_ratio": round(arith_mem_ratio, 4),
+        "mem_op_ratio": round(mem_op_ratio, 4),
+        "fp_ratio": round(fp_ratio, 4),
+        "gep_density": round(gep_density, 4),
+        "multi_dim_gep_ratio": round(multi_dim_gep_ratio, 4),
+        "nested_loop_ratio": round(nested_loop_ratio, 4),
         "branch_density": round(branch_density, 4),
         "call_ratio": round(call_ratio, 4),
     }
@@ -227,9 +254,10 @@ def main() -> int:
         feat = extract_features_for_program(src, clang_path=clang_path, opt_path=opt_path)
         rows.append(feat)
         print(
-            f"{feat['program']:12s} | inst={feat['instruction_count']:4d} bb={feat['basic_blocks']:3d} "
+            f"{feat['program']:15s} ({feat['family']:10s}) | inst={feat['instruction_count']:4d} "
             f"loops={feat['loop_count']:2d}(d={feat['max_loop_depth']}) "
-            f"mem={feat['mem_ops']:3d} arith/mem={feat['arith_mem_ratio']:.2f} calls={feat['calls']:2d}"
+            f"2d_gep={feat['multi_dim_gep_ratio']:.2f} fp={feat['fp_ratio']:.2f} "
+            f"arith/mem={feat['arith_mem_ratio']:.2f}"
         )
 
     write_features_csv(rows, csv_path=args.output)

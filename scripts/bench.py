@@ -16,6 +16,7 @@ import ctypes
 import math
 import os
 import platform
+import random
 import shutil
 import statistics
 import subprocess
@@ -53,6 +54,80 @@ def discover_benchmarks(bench_dir: Path = BENCH_DIR) -> List[Path]:
     if not bench_dir.exists():
         return []
     return sorted(bench_dir.glob("*.c"))
+
+
+FAMILY_MAP: Dict[str, str] = {
+    "2mm": "2mm",
+    "2mm_200": "2mm",
+    "3mm": "3mm",
+    "3mm_col": "3mm",
+    "atax": "atax",
+    "atax_800": "atax",
+    "bicg": "bicg",
+    "bicg_800": "bicg",
+    "cholesky": "cholesky",
+    "cholesky_col": "cholesky",
+    "covariance": "covariance",
+    "covariance_col": "covariance",
+    "doitgen": "doitgen",
+    "doitgen_col": "doitgen",
+    "fdtd_2d": "fdtd_2d",
+    "fdtd_2d_fused": "fdtd_2d",
+    "gemm": "gemm",
+    "gemm_256": "gemm",
+    "jacobi_2d": "jacobi_2d",
+    "jacobi_512": "jacobi_2d",
+    "lu": "lu",
+    "lu_256": "lu",
+    "mm": "mm",
+    "mm_256": "mm",
+    "mm_ikj": "mm",
+    "mvt": "mvt",
+    "mvt_800": "mvt",
+    "mvt_row": "mvt",
+    "sieve": "sieve",
+    "sort": "sort",
+    "sort_40k": "sort",
+    "stencil": "stencil",
+    "stencil_256": "stencil",
+    "string_ops": "string_ops",
+    "syrk": "syrk",
+    "syrk_col": "syrk",
+    "trmm": "trmm",
+    "trmm_col": "trmm",
+}
+
+
+def get_kernel_family(program_name: str) -> str:
+    """Map a benchmark stem to its kernel family for Leave-One-Family-Out evaluation."""
+    if program_name in FAMILY_MAP:
+        return FAMILY_MAP[program_name]
+    return program_name.split("_")[0]
+
+
+def get_text_size(exe_path: Path) -> int:
+    """
+    Return the .text section size (bytes) using `size` (or `llvm-size`), falling back
+    to file byte size when section tools are unavailable.
+    """
+    size_bin = shutil.which("llvm-size") or shutil.which("size")
+    if size_bin:
+        try:
+            proc = subprocess.run(
+                [size_bin, str(exe_path)],
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                check=True,
+            )
+            lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+            if len(lines) >= 2:
+                parts = lines[1].split()
+                if parts and parts[0].isdigit():
+                    return int(parts[0])
+        except (subprocess.SubprocessError, OSError, ValueError):
+            pass
+    return os.path.getsize(exe_path)
 
 
 def parse_checksum(stdout: str) -> str:
@@ -229,6 +304,80 @@ def time_executable(
     return statistics.median(timings), checksum
 
 
+def time_interleaved(
+    configs: Dict[str, Path],
+    runs: int = 15,
+    timeout: float = 30.0,
+    cpu_core: int = 2,
+    seed: int = 42,
+) -> Dict[str, Tuple[float, float, str]]:
+    """
+    Run all executables in `configs` interleaved across `runs` rounds (shuffled each round)
+    to reduce VM drift/noise. Returns {label: (median_s, half_iqr_s, checksum)}.
+    """
+    rng = random.Random(seed)
+    labels = list(configs.keys())
+    samples: Dict[str, List[float]] = {k: [] for k in labels}
+    checksums: Dict[str, str] = {k: "" for k in labels}
+
+    # Warm-up pass (discarded) to stabilize instruction cache / frequency scaling
+    for lbl in labels:
+        _run_pinned([str(configs[lbl])], timeout=timeout, cpu_core=cpu_core)
+
+    for _ in range(runs):
+        order = list(labels)
+        rng.shuffle(order)
+        for lbl in order:
+            elapsed, stdout = _run_pinned([str(configs[lbl])], timeout=timeout, cpu_core=cpu_core)
+            samples[lbl].append(elapsed)
+            checksums[lbl] = parse_checksum(stdout)
+
+    out: Dict[str, Tuple[float, float, str]] = {}
+    for lbl in labels:
+        vals = sorted(samples[lbl])
+        med = statistics.median(vals)
+        if len(vals) >= 4:
+            q1 = vals[len(vals) // 4]
+            q3 = vals[(3 * len(vals)) // 4]
+            spread = 0.5 * (q3 - q1)
+        else:
+            spread = 0.0
+        out[lbl] = (med, spread, checksums[lbl])
+    return out
+
+
+def build_executable(
+    src_path: Path,
+    passes_or_flag: str,
+    exe_path: Path,
+    ll_path: Optional[Path] = None,
+    clang_path: str = "clang",
+    opt_path: str = "opt",
+    timeout: float = 60.0,
+) -> float:
+    """Compile either a baseline flag or an opt pass pipeline to `exe_path`, returning compile_time."""
+    if passes_or_flag in BASELINES:
+        return compile_baseline(src_path, passes_or_flag, exe_path, clang_path=clang_path, timeout=timeout)
+
+    with tempfile.TemporaryDirectory(prefix="llvm_build_") as tmpdir:
+        tmp = Path(tmpdir)
+        ir_compile_time = 0.0
+        if ll_path is None:
+            ll_path = tmp / f"{src_path.stem}.ll"
+            ir_compile_time = compile_to_ir(src_path, ll_path, clang_path=clang_path, timeout=timeout)
+        opt_bc_path = tmp / f"{src_path.stem}_opt.bc"
+        opt_compile_time = run_opt_and_compile(
+            ll_path,
+            passes_or_flag,
+            opt_bc_path,
+            exe_path,
+            clang_path=clang_path,
+            opt_path=opt_path,
+            timeout=timeout,
+        )
+        return ir_compile_time + opt_compile_time
+
+
 def get_o0_reference(
     src_path: Path,
     clang_path: str = "clang",
@@ -239,7 +388,7 @@ def get_o0_reference(
     with tempfile.TemporaryDirectory(prefix="llvm_o0_") as tmpdir:
         exe_path = Path(tmpdir) / (src_path.stem + ("_o0.exe" if os.name == "nt" else "_o0"))
         compile_time = compile_baseline(src_path, "-O0", exe_path, clang_path=clang_path, timeout=timeout)
-        size = os.path.getsize(exe_path)
+        size = get_text_size(exe_path)
         runtime, stdout = _run_pinned([str(exe_path)], timeout=timeout, cpu_core=cpu_core)
         return parse_checksum(stdout), runtime, size, compile_time
 
@@ -260,35 +409,20 @@ def benchmark_config(
     on `src_path`, returning a dict matching CSV_COLUMNS.
     """
     prog_name = src_path.stem
-    is_baseline = passes_or_flag in BASELINES
-
     with tempfile.TemporaryDirectory(prefix="llvm_bench_") as tmpdir:
         tmp = Path(tmpdir)
         exe_name = f"{prog_name}.exe" if os.name == "nt" else prog_name
         exe_path = tmp / exe_name
-
-        if is_baseline:
-            compile_time = compile_baseline(
-                src_path, passes_or_flag, exe_path, clang_path=clang_path, timeout=max(60.0, timeout)
-            )
-        else:
-            ir_compile_time = 0.0
-            if ll_path is None:
-                ll_path = tmp / f"{prog_name}.ll"
-                ir_compile_time = compile_to_ir(src_path, ll_path, clang_path=clang_path, timeout=max(60.0, timeout))
-            opt_bc_path = tmp / f"{prog_name}_opt.bc"
-            opt_compile_time = run_opt_and_compile(
-                ll_path,
-                passes_or_flag,
-                opt_bc_path,
-                exe_path,
-                clang_path=clang_path,
-                opt_path=opt_path,
-                timeout=max(60.0, timeout),
-            )
-            compile_time = ir_compile_time + opt_compile_time
-
-        size = os.path.getsize(exe_path)
+        compile_time = build_executable(
+            src_path=src_path,
+            passes_or_flag=passes_or_flag,
+            exe_path=exe_path,
+            ll_path=ll_path,
+            clang_path=clang_path,
+            opt_path=opt_path,
+            timeout=max(60.0, timeout),
+        )
+        size = get_text_size(exe_path)
         median_rt, checksum = time_executable(exe_path, runs=runs, timeout=timeout, cpu_core=cpu_core)
         correct = checksums_match(checksum, ref_checksum)
 

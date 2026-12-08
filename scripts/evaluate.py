@@ -1,19 +1,19 @@
 #!/usr/bin/env python3
 """
-Step 9: Evaluation & visualization.
+Step 9: Evaluation & visualization (per-program and per-family).
 
-Evaluates engine predictions (v1 rules, v2 ML LOOCV) against -O2, -O3, and random search (best.csv).
-Reports speedup, binary size, compile time, correctness, and wins/ties/losses.
-Generates summary CSV (results/eval_summary.csv) and 3 bar charts in results/.
+Consumes results/validated.csv (from interleaved 15-run validate.py; runs validate.py
+automatically if missing unless --skip-exec is passed).
+Uses a +/-5% tie band so only real wins beyond measurement noise are counted.
+Reports per-program table, per-family geomean summary, wins/ties/losses, and 3+ bar charts.
 """
 
 from __future__ import annotations
 
 import argparse
-import subprocess
 import sys
 from pathlib import Path
-from typing import Dict, List
+from typing import List
 
 import matplotlib
 matplotlib.use("Agg")
@@ -27,10 +27,11 @@ if str(SCRIPT_DIR) not in sys.path:
 
 import bench  # noqa: E402
 import engine as engine_mod  # noqa: E402
-import search as search_mod  # noqa: E402
+import validate as validate_mod  # noqa: E402
 
 EVAL_CSV = bench.RESULTS_DIR / "eval_summary.csv"
-TIE_TOL = 0.01  # +/- 1% runtime counts as a tie
+FAMILY_CSV = bench.RESULTS_DIR / "eval_by_family.csv"
+TIE_TOL = 0.05  # +/- 5% tie band to avoid counting timing noise as wins
 
 
 def classify_wtl(candidate_rt: float, ref_rt: float, tol: float = TIE_TOL) -> str:
@@ -45,162 +46,93 @@ def classify_wtl(candidate_rt: float, ref_rt: float, tol: float = TIE_TOL) -> st
     return "tie"
 
 
-def load_baseline_table(runs_csv: Path) -> pd.DataFrame:
-    """Load latest baseline rows (-O2, -O3, -Os) from results/runs.csv."""
-    if not runs_csv.exists():
-        return pd.DataFrame()
-    df = pd.read_csv(runs_csv)
-    df = df[df["correct"].astype(str).str.lower() == "true"].copy()
-    # Keep most recent entry per (program, passes)
-    df = df.drop_duplicates(subset=["program", "passes"], keep="last")
-    return df
+def geomean(series: pd.Series) -> float:
+    """Compute geometric mean over positive finite values."""
+    vals = pd.to_numeric(series, errors="coerce").dropna()
+    vals = vals[vals > 0]
+    if len(vals) == 0:
+        return float("nan")
+    return float(np.exp(np.mean(np.log(vals))))
 
 
-def evaluate_predictions(
-    runs: int = 10,
-    timeout: float = 30.0,
-    cpu_core: int = 2,
-    skip_exec: bool = False,
-) -> pd.DataFrame:
-    """Evaluate v1 and v2 engine sequences and combine with baselines + random search."""
-    preds_df = pd.read_csv(engine_mod.PREDICTIONS_CSV)
-    runs_df = load_baseline_table(bench.RUNS_CSV)
-    best_df = pd.read_csv(search_mod.BEST_CSV) if search_mod.BEST_CSV.exists() else pd.DataFrame()
+def add_wtl_columns(df: pd.DataFrame, tol: float = TIE_TOL) -> pd.DataFrame:
+    """Add win/tie/loss classification columns using the +/-tol band."""
+    out = df.copy()
+    pairs = [
+        ("v1_vs_o2", "v1_runtime", "o2_runtime", "v1_correct"),
+        ("v2_vs_o2", "v2_runtime", "o2_runtime", "v2_correct"),
+        ("search_vs_o2", "search_runtime", "o2_runtime", "search_correct"),
+        ("v1_vs_o3", "v1_runtime", "o3_runtime", "v1_correct"),
+        ("v2_vs_o3", "v2_runtime", "o3_runtime", "v2_correct"),
+        ("search_vs_o3", "search_runtime", "o3_runtime", "search_correct"),
+    ]
+    for col_name, cand_col, ref_col, ok_col in pairs:
+        out[col_name] = [
+            classify_wtl(float(r[cand_col]), float(r[ref_col]), tol=tol) if bool(r.get(ok_col, True)) else "loss"
+            for r in out.to_dict(orient="records")
+        ]
+    return out
 
-    clang_path = opt_path = ""
-    if not skip_exec:
-        clang_path, opt_path = bench.check_toolchain()
 
-    rows: List[Dict[str, object]] = []
-    for rec in preds_df.to_dict(orient="records"):
-        prog = str(rec["program"])
-        src_path = bench.BENCH_DIR / f"{prog}.c"
-
-        def lookup_run(passes_label: str) -> Dict[str, object]:
-            sub = runs_df[(runs_df["program"] == prog) & (runs_df["passes"] == passes_label)]
-            if len(sub) > 0:
-                r = sub.iloc[-1]
-                return {
-                    "runtime": float(r["runtime"]),
-                    "size": int(r["size"]),
-                    "compile_time": float(r["compile_time"]),
-                    "correct": True,
-                }
-            return {"runtime": np.nan, "size": np.nan, "compile_time": np.nan, "correct": False}
-
-        o2 = lookup_run("-O2")
-        o3 = lookup_run("-O3")
-
-        if len(best_df) > 0 and prog in set(best_df["program"]):
-            b = best_df[best_df["program"] == prog].iloc[-1]
-            rand_rt = float(b["best_runtime"])
-            rand_sz = int(b["best_size"])
-            rand_ct = np.nan
-            rand_ok = True
-        else:
-            rand_rt = rand_sz = rand_ct = np.nan
-            rand_ok = False
-
-        v1_passes = str(rec.get("v1_passes", "") or "")
-        v2_passes = str(rec.get("v2_passes", "") or "")
-
-        def run_or_lookup(passes_str: str) -> Dict[str, object]:
-            if not passes_str or passes_str == "nan":
-                return {"runtime": np.nan, "size": np.nan, "compile_time": np.nan, "correct": False}
-            existing = lookup_run(passes_str)
-            if skip_exec or existing["correct"]:
-                return existing
-            if not src_path.exists():
-                return existing
-            try:
-                ref_chk, _, _, _ = bench.get_o0_reference(
-                    src_path, clang_path=clang_path, timeout=timeout, cpu_core=cpu_core
-                )
-                res = bench.benchmark_config(
-                    src_path,
-                    passes_str,
-                    ref_chk,
-                    runs=runs,
-                    timeout=timeout,
-                    cpu_core=cpu_core,
-                    clang_path=clang_path,
-                    opt_path=opt_path,
-                )
-                bench.append_run_row(res)
-                return res
-            except (subprocess.SubprocessError, OSError) as exc:
-                print(f"  [warn] {prog} failed with passes={passes_str}: {exc}", file=sys.stderr)
-                return {"runtime": np.nan, "size": np.nan, "compile_time": np.nan, "correct": False}
-
-        v1_res = run_or_lookup(v1_passes)
-        v2_res = run_or_lookup(v2_passes)
-
-        o2_rt = float(o2["runtime"])
-        o3_rt = float(o3["runtime"])
-        v1_rt = float(v1_res["runtime"])
-        v2_rt = float(v2_res["runtime"])
-
-        rows.append(
+def compute_family_summary(df: pd.DataFrame) -> pd.DataFrame:
+    """Aggregate runtime speedups per kernel family using geometric mean."""
+    fam_rows = []
+    for family, grp in df.groupby("family", sort=True):
+        fam_rows.append(
             {
-                "program": prog,
-                "o2_runtime": o2_rt,
-                "o3_runtime": o3_rt,
-                "search_runtime": rand_rt,
-                "v1_runtime": v1_rt,
-                "v2_runtime": v2_rt,
-                "o2_size": o2["size"],
-                "o3_size": o3["size"],
-                "search_size": rand_sz,
-                "v1_size": v1_res["size"],
-                "v2_size": v2_res["size"],
-                "o2_compile_time": o2["compile_time"],
-                "o3_compile_time": o3["compile_time"],
-                "v1_compile_time": v1_res["compile_time"],
-                "v2_compile_time": v2_res["compile_time"],
-                "v1_correct": bool(v1_res["correct"]),
-                "v2_correct": bool(v2_res["correct"]),
-                "v1_speedup_vs_o2": round(o2_rt / v1_rt, 4) if np.isfinite(o2_rt) and np.isfinite(v1_rt) and v1_rt > 0 else np.nan,
-                "v2_speedup_vs_o2": round(o2_rt / v2_rt, 4) if np.isfinite(o2_rt) and np.isfinite(v2_rt) and v2_rt > 0 else np.nan,
-                "v1_speedup_vs_o3": round(o3_rt / v1_rt, 4) if np.isfinite(o3_rt) and np.isfinite(v1_rt) and v1_rt > 0 else np.nan,
-                "v2_speedup_vs_o3": round(o3_rt / v2_rt, 4) if np.isfinite(o3_rt) and np.isfinite(v2_rt) and v2_rt > 0 else np.nan,
-                "search_speedup_vs_o2": round(o2_rt / rand_rt, 4) if np.isfinite(o2_rt) and np.isfinite(rand_rt) and rand_rt > 0 else np.nan,
-                "v1_vs_o2": classify_wtl(v1_rt, o2_rt),
-                "v2_vs_o2": classify_wtl(v2_rt, o2_rt),
-                "v2_vs_o3": classify_wtl(v2_rt, o3_rt),
-                "search_vs_o3": classify_wtl(rand_rt, o3_rt),
+                "family": family,
+                "variants": len(grp),
+                "o3_vs_o2_geomean": round(geomean(grp["o3_speedup_vs_o2"]), 4),
+                "search_vs_o2_geomean": round(geomean(grp["search_speedup_vs_o2"]), 4),
+                "v1_vs_o2_geomean": round(geomean(grp["v1_speedup_vs_o2"]), 4),
+                "v2_vs_o2_geomean": round(geomean(grp["v2_speedup_vs_o2"]), 4),
+                "search_vs_o3_geomean": round(geomean(grp["search_speedup_vs_o3"]), 4),
+                "v1_vs_o3_geomean": round(geomean(grp["v1_speedup_vs_o3"]), 4),
+                "v2_vs_o3_geomean": round(geomean(grp["v2_speedup_vs_o3"]), 4),
             }
         )
-
-    out_df = pd.DataFrame(rows)
-    EVAL_CSV.parent.mkdir(parents=True, exist_ok=True)
-    out_df.to_csv(EVAL_CSV, index=False)
-    return out_df
+    return pd.DataFrame(fam_rows)
 
 
-def plot_charts(df: pd.DataFrame, out_dir: Path = bench.RESULTS_DIR) -> List[Path]:
-    """Generate 3 grouped bar charts: Speedup vs -O2, Binary Size, Compile Time."""
+def plot_charts(df: pd.DataFrame, fam_df: pd.DataFrame, out_dir: Path = bench.RESULTS_DIR) -> List[Path]:
+    """Generate bar charts: per-family speedup, per-program speedup, .text size, and compile time."""
     out_dir.mkdir(parents=True, exist_ok=True)
-    programs = df["program"].tolist()
-    x = np.arange(len(programs))
-    width = 0.22
     generated: List[Path] = []
+    width = 0.21
 
-    # 1. Speedup vs -O2 (higher is better)
-    fig, ax = plt.subplots(figsize=(12, 5))
-    o3_sp = (df["o2_runtime"] / df["o3_runtime"]).fillna(0)
-    v1_sp = df["v1_speedup_vs_o2"].fillna(0)
-    v2_sp = df["v2_speedup_vs_o2"].fillna(0)
-    sr_sp = df["search_speedup_vs_o2"].fillna(0)
-
-    ax.bar(x - 1.5 * width, o3_sp, width, label="-O3")
-    ax.bar(x - 0.5 * width, v1_sp, width, label="Engine v1 (Rules)")
-    ax.bar(x + 0.5 * width, v2_sp, width, label="Engine v2 (ML LOOCV)")
-    ax.bar(x + 1.5 * width, sr_sp, width, label="Random+Greedy Search")
+    # 1. Per-family geomean speedup vs -O2 (primary summary chart)
+    families = fam_df["family"].tolist()
+    xf = np.arange(len(families))
+    fig, ax = plt.subplots(figsize=(max(10, len(families) * 0.7), 5))
+    ax.bar(xf - 1.5 * width, fam_df["o3_vs_o2_geomean"].fillna(0), width, label="-O3")
+    ax.bar(xf - 0.5 * width, fam_df["v1_vs_o2_geomean"].fillna(0), width, label="Engine v1 (-O2+rules)")
+    ax.bar(xf + 0.5 * width, fam_df["v2_vs_o2_geomean"].fillna(0), width, label="Engine v2 (ML LOFO)")
+    ax.bar(xf + 1.5 * width, fam_df["search_vs_o2_geomean"].fillna(0), width, label="Search (-O2 seeded)")
     ax.axhline(1.0, color="black", linestyle="--", linewidth=1, label="-O2 baseline (1.0x)")
-    ax.set_xticks(x)
-    ax.set_xticklabels(programs, rotation=35, ha="right")
+    ax.set_xticks(xf)
+    ax.set_xticklabels(families, rotation=35, ha="right")
+    ax.set_ylabel("Geomean Speedup vs -O2 (higher is better)")
+    ax.set_title("Per-Family Runtime Speedup Relative to -O2 (15-Run Interleaved)")
+    ax.legend()
+    fig.tight_layout()
+    p0 = out_dir / "chart_family_speedup.png"
+    fig.savefig(p0, dpi=150)
+    plt.close(fig)
+    generated.append(p0)
+
+    # 2. Per-program speedup vs -O2
+    programs = df["program"].tolist()
+    xp = np.arange(len(programs))
+    fig, ax = plt.subplots(figsize=(max(12, len(programs) * 0.45), 5))
+    ax.bar(xp - 1.5 * width, df["o3_speedup_vs_o2"].fillna(0), width, label="-O3")
+    ax.bar(xp - 0.5 * width, df["v1_speedup_vs_o2"].fillna(0), width, label="Engine v1")
+    ax.bar(xp + 0.5 * width, df["v2_speedup_vs_o2"].fillna(0), width, label="Engine v2")
+    ax.bar(xp + 1.5 * width, df["search_speedup_vs_o2"].fillna(0), width, label="Search")
+    ax.axhline(1.0, color="black", linestyle="--", linewidth=1)
+    ax.set_xticks(xp)
+    ax.set_xticklabels(programs, rotation=45, ha="right", fontsize=8)
     ax.set_ylabel("Speedup vs -O2 (higher is better)")
-    ax.set_title("Runtime Speedup Relative to -O2")
+    ax.set_title("Per-Program Speedup Relative to -O2")
     ax.legend()
     fig.tight_layout()
     p1 = out_dir / "chart_speedup.png"
@@ -208,16 +140,16 @@ def plot_charts(df: pd.DataFrame, out_dir: Path = bench.RESULTS_DIR) -> List[Pat
     plt.close(fig)
     generated.append(p1)
 
-    # 2. Binary size (bytes)
-    fig, ax = plt.subplots(figsize=(12, 5))
-    ax.bar(x - 1.5 * width, df["o2_size"].fillna(0), width, label="-O2")
-    ax.bar(x - 0.5 * width, df["o3_size"].fillna(0), width, label="-O3")
-    ax.bar(x + 0.5 * width, df["v1_size"].fillna(0), width, label="Engine v1")
-    ax.bar(x + 1.5 * width, df["v2_size"].fillna(0), width, label="Engine v2")
-    ax.set_xticks(x)
-    ax.set_xticklabels(programs, rotation=35, ha="right")
-    ax.set_ylabel("Executable Size (bytes)")
-    ax.set_title("Compiled Binary Size Comparison")
+    # 3. .text code size (bytes)
+    fig, ax = plt.subplots(figsize=(max(12, len(programs) * 0.45), 5))
+    ax.bar(xp - 1.5 * width, df["o2_size"].fillna(0), width, label="-O2")
+    ax.bar(xp - 0.5 * width, df["o3_size"].fillna(0), width, label="-O3")
+    ax.bar(xp + 0.5 * width, df["v1_size"].fillna(0), width, label="Engine v1")
+    ax.bar(xp + 1.5 * width, df["v2_size"].fillna(0), width, label="Engine v2")
+    ax.set_xticks(xp)
+    ax.set_xticklabels(programs, rotation=45, ha="right", fontsize=8)
+    ax.set_ylabel(".text Section Size (bytes)")
+    ax.set_title("Compiled .text Code Size Comparison")
     ax.legend()
     fig.tight_layout()
     p2 = out_dir / "chart_size.png"
@@ -225,14 +157,14 @@ def plot_charts(df: pd.DataFrame, out_dir: Path = bench.RESULTS_DIR) -> List[Pat
     plt.close(fig)
     generated.append(p2)
 
-    # 3. Compile time (seconds)
-    fig, ax = plt.subplots(figsize=(12, 5))
-    ax.bar(x - 1.5 * width, df["o2_compile_time"].fillna(0), width, label="-O2")
-    ax.bar(x - 0.5 * width, df["o3_compile_time"].fillna(0), width, label="-O3")
-    ax.bar(x + 0.5 * width, df["v1_compile_time"].fillna(0), width, label="Engine v1")
-    ax.bar(x + 1.5 * width, df["v2_compile_time"].fillna(0), width, label="Engine v2")
-    ax.set_xticks(x)
-    ax.set_xticklabels(programs, rotation=35, ha="right")
+    # 4. Compile time (seconds)
+    fig, ax = plt.subplots(figsize=(max(12, len(programs) * 0.45), 5))
+    ax.bar(xp - 1.5 * width, df["o2_compile_time"].fillna(0), width, label="-O2")
+    ax.bar(xp - 0.5 * width, df["o3_compile_time"].fillna(0), width, label="-O3")
+    ax.bar(xp + 0.5 * width, df["v1_compile_time"].fillna(0), width, label="Engine v1")
+    ax.bar(xp + 1.5 * width, df["v2_compile_time"].fillna(0), width, label="Engine v2")
+    ax.set_xticks(xp)
+    ax.set_xticklabels(programs, rotation=45, ha="right", fontsize=8)
     ax.set_ylabel("Compile Time (s)")
     ax.set_title("Compile Time Comparison")
     ax.legend()
@@ -247,7 +179,7 @@ def plot_charts(df: pd.DataFrame, out_dir: Path = bench.RESULTS_DIR) -> List[Pat
 
 def print_wtl_summary(df: pd.DataFrame) -> None:
     """Print wins/ties/losses counts across evaluated columns."""
-    for col in ["v1_vs_o2", "v2_vs_o2", "v2_vs_o3", "search_vs_o3"]:
+    for col in ["search_vs_o2", "v1_vs_o2", "v2_vs_o2", "search_vs_o3", "v1_vs_o3", "v2_vs_o3"]:
         if col in df.columns:
             vc = df[col].value_counts().to_dict()
             w = vc.get("win", 0)
@@ -257,43 +189,66 @@ def print_wtl_summary(df: pd.DataFrame) -> None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Evaluate decision engines vs baselines and search")
-    parser.add_argument("--runs", type=int, default=10, help="Runs per median for engine evaluation")
+    parser = argparse.ArgumentParser(description="Evaluate validated runs per program and per family")
+    parser.add_argument("--runs", type=int, default=15, help="Interleaved runs if running validate.py")
     parser.add_argument("--timeout", type=float, default=30.0, help="Timeout per execution")
-    parser.add_argument("--cpu", type=int, default=2, help="CPU core for taskset")
-    parser.add_argument("--skip-exec", action="store_true", help="Summarize existing CSVs without running clang/opt")
+    parser.add_argument("--cpu", type=int, default=2, help="CPU core for affinity pinning")
+    parser.add_argument("--win-tol", type=float, default=TIE_TOL, help="Tie tolerance band (default: 0.05 = +/-5%)")
+    parser.add_argument("--revalidate", action="store_true", help="Force re-running interleaved validate.py")
+    parser.add_argument("--skip-exec", action="store_true", help="Only read existing results/validated.csv")
     args = parser.parse_args()
 
-    if not engine_mod.PREDICTIONS_CSV.exists():
-        print(f"Missing {engine_mod.PREDICTIONS_CSV}. Run `python scripts/engine.py` first.", file=sys.stderr)
+    if args.revalidate or (not validate_mod.VALIDATED_CSV.exists() and not args.skip_exec):
+        if not engine_mod.PREDICTIONS_CSV.exists():
+            print(f"Missing {engine_mod.PREDICTIONS_CSV}. Run `python scripts/engine.py` first.", file=sys.stderr)
+            return 1
+        try:
+            validate_mod.validate_all(runs=args.runs, timeout=args.timeout, cpu_core=args.cpu)
+        except RuntimeError as exc:
+            print(f"[TOOLCHAIN ERROR] {exc}", file=sys.stderr)
+            return 2
+
+    if not validate_mod.VALIDATED_CSV.exists():
+        print(f"Missing {validate_mod.VALIDATED_CSV}. Run `python scripts/validate.py` first.", file=sys.stderr)
         return 1
 
-    try:
-        df = evaluate_predictions(
-            runs=args.runs, timeout=args.timeout, cpu_core=args.cpu, skip_exec=args.skip_exec
-        )
-    except RuntimeError as exc:
-        print(f"[TOOLCHAIN ERROR] {exc}", file=sys.stderr)
-        return 2
+    df = pd.read_csv(validate_mod.VALIDATED_CSV)
+    df = add_wtl_columns(df, tol=args.win_tol)
+    fam_df = compute_family_summary(df)
+
+    df.to_csv(EVAL_CSV, index=False)
+    fam_df.to_csv(FAMILY_CSV, index=False)
 
     cols = [
         "program",
+        "family",
         "o2_runtime",
-        "o3_runtime",
-        "search_runtime",
-        "v1_runtime",
-        "v2_runtime",
+        "o2_spread",
+        "search_speedup_vs_o2",
         "v1_speedup_vs_o2",
         "v2_speedup_vs_o2",
         "v1_correct",
         "v2_correct",
     ]
+    print("=== Per-Program Validated Summary ===")
     print(df[cols].to_string(index=False))
-    print("\nWins / Ties / Losses (+/-1% tie band):")
+
+    print("\n=== Per-Family Geomean Speedup vs -O2 ===")
+    print(fam_df.to_string(index=False))
+
+    print("\n=== Overall Geomean Speedup vs -O2 (across families) ===")
+    print(
+        f"  -O3    : {geomean(fam_df['o3_vs_o2_geomean']):.3f}x\n"
+        f"  Search : {geomean(fam_df['search_vs_o2_geomean']):.3f}x\n"
+        f"  v1     : {geomean(fam_df['v1_vs_o2_geomean']):.3f}x\n"
+        f"  v2     : {geomean(fam_df['v2_vs_o2_geomean']):.3f}x"
+    )
+
+    print(f"\nWins / Ties / Losses (+/-{int(args.win_tol * 100)}% tie band):")
     print_wtl_summary(df)
 
-    charts = plot_charts(df)
-    print(f"\nSaved evaluation summary to {EVAL_CSV}")
+    charts = plot_charts(df, fam_df)
+    print(f"\nSaved {EVAL_CSV} and {FAMILY_CSV}")
     for c in charts:
         print(f"Saved chart: {c}")
     return 0

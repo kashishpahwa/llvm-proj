@@ -75,10 +75,14 @@ LOOP_PASSES = {
 BEST_CSV = bench.RESULTS_DIR / "best.csv"
 BEST_COLUMNS = [
     "program",
+    "family",
+    "best_strategy",
     "best_passes",
     "best_runtime",
+    "best_spread",
     "best_size",
     "o2_runtime",
+    "o2_spread",
     "o3_runtime",
     "speedup_vs_o2",
     "speedup_vs_o3",
@@ -86,6 +90,59 @@ BEST_COLUMNS = [
     "valid_trials",
     "failed_trials",
 ]
+
+
+def apply_strategy(o2_pipeline: str, strategy: str) -> str:
+    """Map a portable strategy label onto a program's expanded -O2 pipeline."""
+    if strategy == "o2_base":
+        return o2_pipeline
+    if strategy == "o2_interchange":
+        return inject_before_vectorize(o2_pipeline, ["loop-interchange"])
+    if strategy == "o2_interchange_early":
+        return inject_early_loop_stage(o2_pipeline, ["loop-interchange"])
+    if strategy == "o2_unroll_jam":
+        return inject_before_vectorize(o2_pipeline, ["loop-unroll-and-jam"])
+    if strategy == "o2_interchange_jam":
+        return inject_before_vectorize(o2_pipeline, ["loop-interchange", "loop-unroll-and-jam"])
+    if strategy == "o2_fusion":
+        return inject_before_vectorize(o2_pipeline, ["loop-fusion"])
+    if strategy == "o2_distribute":
+        return inject_before_vectorize(o2_pipeline, ["loop-distribute"])
+    if strategy == "o2_load_elim":
+        return inject_before_vectorize(o2_pipeline, ["loop-load-elim"])
+    if strategy == "o2_fusion_dist":
+        return inject_before_vectorize(o2_pipeline, ["loop-distribute", "loop-fusion", "loop-load-elim"])
+    if strategy == "o2_ablate_unroll":
+        return o2_pipeline.replace("loop-unroll<O2>,", "").replace(",loop-unroll<O2>", "")
+    return o2_pipeline
+
+
+def infer_strategy_label(pass_str: str, o2_pipeline: str) -> str:
+    """Infer strategy label for a mutated/custom pass pipeline."""
+    for strat in [
+        "o2_base",
+        "o2_interchange",
+        "o2_interchange_early",
+        "o2_unroll_jam",
+        "o2_interchange_jam",
+        "o2_fusion",
+        "o2_distribute",
+        "o2_load_elim",
+        "o2_fusion_dist",
+        "o2_ablate_unroll",
+    ]:
+        if pass_str == apply_strategy(o2_pipeline, strat):
+            return strat
+    for opp, strat in [
+        ("loop-interchange", "o2_interchange"),
+        ("loop-unroll-and-jam", "o2_unroll_jam"),
+        ("loop-fusion", "o2_fusion"),
+        ("loop-distribute", "o2_distribute"),
+        ("loop-load-elim", "o2_load_elim"),
+    ]:
+        if opp in pass_str:
+            return strat
+    return "o2_base" if pass_str.startswith("annotation2metadata") or pass_str == "default<O2>" else "custom"
 
 
 def format_custom_sequence(seq: List[str], add_loop_prep: bool = True) -> str:
@@ -204,12 +261,12 @@ def evaluate_pass_string(
 
 def search_program(
     src_path: Path,
-    n_trials: int = 80,
+    n_trials: int = 40,
     min_len: int = 6,
     max_len: int = 12,
-    greedy_steps: int = 4,
+    greedy_steps: int = 3,
     search_runs: int = 3,
-    verify_runs: int = 10,
+    verify_runs: int = 15,
     timeout: float = 30.0,
     cpu_core: int = 2,
     target: str = "runtime",
@@ -218,28 +275,18 @@ def search_program(
     clang_path: str = "clang",
     opt_path: str = "opt",
 ) -> Dict[str, object]:
-    """Run -O2 seeded mutations + random/greedy search on a single benchmark."""
+    """Run -O2 seeded mutations + random/greedy search + interleaved gate on a single benchmark."""
     rng = random.Random(seed)
     prog_name = src_path.stem
-    print(f"\n[search] === {prog_name} (target={target}, trials={n_trials}) ===")
+    family = bench.get_kernel_family(prog_name)
+    print(f"\n[search] === {prog_name} (family={family}, target={target}, trials={n_trials}) ===")
 
     ref_checksum, _, _, _ = bench.get_o0_reference(
         src_path, clang_path=clang_path, timeout=timeout, cpu_core=cpu_core
     )
-    o2_row = bench.benchmark_config(
-        src_path, "-O2", ref_checksum, runs=verify_runs, timeout=timeout, cpu_core=cpu_core,
-        clang_path=clang_path, opt_path=opt_path,
-    )
-    o3_row = bench.benchmark_config(
-        src_path, "-O3", ref_checksum, runs=verify_runs, timeout=timeout, cpu_core=cpu_core,
-        clang_path=clang_path, opt_path=opt_path,
-    )
-    print(
-        f"  Baselines: -O2={o2_row['runtime']:.4f}s ({o2_row['size']}B), "
-        f"-O3={o3_row['runtime']:.4f}s ({o3_row['size']}B)"
-    )
 
     best_passes = "default<O2>"
+    best_strategy = "o2_base"
     best_row: Optional[Dict[str, object]] = None
     best_score = float("inf")
     seen = set()
@@ -247,7 +294,8 @@ def search_program(
     failed_trials = 0
 
     with tempfile.TemporaryDirectory(prefix=f"search_{prog_name}_") as tmpdir:
-        ll_path = Path(tmpdir) / f"{prog_name}.ll"
+        tmp = Path(tmpdir)
+        ll_path = tmp / f"{prog_name}.ll"
         bench.compile_to_ir(src_path, ll_path, clang_path=clang_path, timeout=max(60.0, timeout))
 
         try:
@@ -255,34 +303,38 @@ def search_program(
         except subprocess.SubprocessError:
             o2_pipeline = "default<O2>"
 
-        # Deterministic high-value seeds first (guarantees search >= -O2)
-        deterministic_seeds: List[str] = [
-            o2_pipeline,
-            "default<O2>",
-            "default<Os>",
-            "default<O1>,function(loop-simplify,lcssa,loop-interchange,loop-vectorize,slp-vectorizer,instcombine,simplifycfg)",
-        ]
-        for opp in OPPORTUNITY_PASSES:
-            deterministic_seeds.append(inject_before_vectorize(o2_pipeline, [opp]))
-            deterministic_seeds.append(inject_early_loop_stage(o2_pipeline, [opp]))
-        deterministic_seeds.append(
-            inject_before_vectorize(o2_pipeline, ["loop-interchange", "loop-unroll-and-jam"])
-        )
-        deterministic_seeds.append(
-            inject_before_vectorize(o2_pipeline, ["loop-distribute", "loop-fusion", "loop-load-elim"])
-        )
+        best_passes = o2_pipeline
 
-        # Build full candidate list: deterministic seeds + ~60% O2 mutations + ~40% custom sequences
-        candidates: List[str] = list(deterministic_seeds)
+        # 1. Named -O2 strategy seeds (guarantees search starts from real -O2)
+        named_strategies = [
+            "o2_base",
+            "o2_interchange",
+            "o2_interchange_early",
+            "o2_unroll_jam",
+            "o2_interchange_jam",
+            "o2_fusion",
+            "o2_distribute",
+            "o2_load_elim",
+            "o2_fusion_dist",
+            "o2_ablate_unroll",
+        ]
+        candidates: List[Tuple[str, str]] = [
+            (strat, apply_strategy(o2_pipeline, strat)) for strat in named_strategies
+        ]
+        candidates.append(("o2_base", "default<O2>"))
+        candidates.append(("custom", "default<Os>"))
+
+        # 2. Randomized -O2 mutations (75%) + compact custom sequences (25%)
         for i in range(n_trials):
-            if i < int(n_trials * 0.6):
-                candidates.append(mutate_o2_pipeline(o2_pipeline, rng))
+            if i < int(n_trials * 0.75):
+                mut = mutate_o2_pipeline(o2_pipeline, rng)
+                candidates.append((infer_strategy_label(mut, o2_pipeline), mut))
             else:
                 length = rng.randint(min_len, max_len)
                 seq = [rng.choice(PASS_POOL) for _ in range(length)]
-                candidates.append(format_custom_sequence(seq, add_loop_prep=True))
+                candidates.append(("custom", format_custom_sequence(seq, add_loop_prep=True)))
 
-        for idx, pass_str in enumerate(candidates):
+        for idx, (strat, pass_str) in enumerate(candidates):
             if pass_str in seen:
                 continue
             seen.add(pass_str)
@@ -308,19 +360,20 @@ def search_program(
             if sc < best_score:
                 best_score = sc
                 best_passes = pass_str
+                best_strategy = strat
                 best_row = row
-                tag = "seed" if idx < len(deterministic_seeds) else f"trial {idx - len(deterministic_seeds) + 1}"
-                label = pass_str if len(pass_str) <= 90 else f"{pass_str[:45]}...{pass_str[-40:]}"
-                print(f"  [{tag:10s}] new best: {row['runtime']:.4f}s ({row['size']}B) | {label}")
+                tag = "seed" if idx < len(named_strategies) + 2 else f"trial {idx - len(named_strategies) - 1}"
+                print(f"  [{tag:10s}] ({best_strategy:20s}) -> {row['runtime']:.4f}s (.text={row['size']}B)")
 
-        # Greedy tail refinement: append/inject helpful passes on top of current best
+        # 3. Greedy tail refinement
         for step in range(greedy_steps):
             improved = False
             step_best_passes = best_passes
+            step_best_strategy = best_strategy
             step_best_score = best_score
             step_best_row = best_row
 
-            greedy_pool = OPPORTUNITY_PASSES + ["instcombine", "simplifycfg", "gvn", "loop-unroll", "slp-vectorizer", "dce"]
+            greedy_pool = OPPORTUNITY_PASSES + ["instcombine", "simplifycfg", "gvn", "loop-unroll", "slp-vectorizer"]
             for cand_pass in greedy_pool:
                 if best_passes.startswith("annotation2metadata") or "loop-vectorize" in best_passes:
                     cand_str = inject_before_vectorize(best_passes, [cand_pass])
@@ -338,48 +391,93 @@ def search_program(
                     continue
                 valid_trials += 1
                 sc = score_row(row, target)
-                if sc < step_best_score * 0.99:
+                if sc < step_best_score * 0.985:
                     step_best_score = sc
                     step_best_passes = cand_str
+                    step_best_strategy = infer_strategy_label(cand_str, o2_pipeline)
                     step_best_row = row
                     improved = True
 
             if improved and step_best_row is not None:
                 best_passes = step_best_passes
+                best_strategy = step_best_strategy
                 best_score = step_best_score
                 best_row = step_best_row
-                print(f"  [greedy {step+1}] improved -> {best_row['runtime']:.4f}s ({best_row['size']}B)")
+                print(f"  [greedy {step+1}] ({best_strategy}) -> {best_row['runtime']:.4f}s (.text={best_row['size']}B)")
             else:
                 break
 
-        # Final verification with verify_runs (10x median)
-        verified_row = bench.benchmark_config(
-            src_path=src_path,
-            passes_or_flag=best_passes,
-            ref_checksum=ref_checksum,
+        # 4. Interleaved confirmation gate (15 runs) against -O2 and -O3 to prevent winner's curse
+        exe_ext = ".exe" if os.name == "nt" else ""
+        o2_exe = tmp / f"{prog_name}_O2{exe_ext}"
+        o3_exe = tmp / f"{prog_name}_O3{exe_ext}"
+        cand_exe = tmp / f"{prog_name}_cand{exe_ext}"
+
+        o2_ct = bench.build_executable(src_path, "-O2", o2_exe, clang_path=clang_path, opt_path=opt_path)
+        o3_ct = bench.build_executable(src_path, "-O3", o3_exe, clang_path=clang_path, opt_path=opt_path)
+        cand_ct = bench.build_executable(
+            src_path, best_passes, cand_exe, ll_path=ll_path, clang_path=clang_path, opt_path=opt_path
+        )
+
+        interleaved = bench.time_interleaved(
+            {"-O2": o2_exe, "-O3": o3_exe, "cand": cand_exe},
             runs=verify_runs,
             timeout=timeout,
             cpu_core=cpu_core,
-            ll_path=ll_path,
-            clang_path=clang_path,
-            opt_path=opt_path,
+            seed=seed,
         )
-        bench.append_run_row(verified_row)
+        o2_med, o2_sp, _ = interleaved["-O2"]
+        o3_med, _, _ = interleaved["-O3"]
+        cand_med, cand_sp, cand_chk = interleaved["cand"]
 
-    best_rt = float(verified_row["runtime"])
-    best_sz = int(verified_row["size"])
-    o2_rt = float(o2_row["runtime"])
-    o3_rt = float(o3_row["runtime"])
+        cand_size = bench.get_text_size(cand_exe)
+        o2_size = bench.get_text_size(o2_exe)
+        o3_size = bench.get_text_size(o3_exe)
+
+        # Keep candidate only if valid AND genuinely beats -O2 (otherwise fall back to -O2 seed)
+        keep_cand = bench.checksums_match(cand_chk, ref_checksum) and (
+            (target == "runtime" and cand_med < o2_med * 0.98)
+            or (target == "size" and cand_size < o2_size)
+        )
+        if not keep_cand and best_passes != o2_pipeline:
+            print(
+                f"  [gate] Candidate ({cand_med:.4f}s) did not beat -O2 ({o2_med:.4f}s) by >2%; "
+                "falling back to -O2 seed."
+            )
+            best_passes = o2_pipeline
+            best_strategy = "o2_base"
+            cand_med = o2_med
+            cand_sp = o2_sp
+            cand_size = o2_size
+            cand_ct = o2_ct
+        else:
+            print(
+                f"  [gate] Confirmed {best_strategy}: {cand_med:.4f}±{cand_sp:.4f}s "
+                f"vs -O2={o2_med:.4f}±{o2_sp:.4f}s, -O3={o3_med:.4f}s"
+            )
+
+        bench.append_run_row({
+            "program": prog_name,
+            "passes": best_passes,
+            "runtime": round(cand_med, 6),
+            "size": cand_size,
+            "compile_time": round(cand_ct, 6),
+            "correct": True,
+        })
 
     return {
         "program": prog_name,
+        "family": family,
+        "best_strategy": best_strategy,
         "best_passes": best_passes,
-        "best_runtime": round(best_rt, 6),
-        "best_size": best_sz,
-        "o2_runtime": round(o2_rt, 6),
-        "o3_runtime": round(o3_rt, 6),
-        "speedup_vs_o2": round(o2_rt / best_rt, 4) if best_rt > 0 else 0.0,
-        "speedup_vs_o3": round(o3_rt / best_rt, 4) if best_rt > 0 else 0.0,
+        "best_runtime": round(cand_med, 6),
+        "best_spread": round(cand_sp, 6),
+        "best_size": cand_size,
+        "o2_runtime": round(o2_med, 6),
+        "o2_spread": round(o2_sp, 6),
+        "o3_runtime": round(o3_med, 6),
+        "speedup_vs_o2": round(o2_med / cand_med, 4) if cand_med > 0 else 0.0,
+        "speedup_vs_o3": round(o3_med / cand_med, 4) if cand_med > 0 else 0.0,
         "target": target,
         "valid_trials": valid_trials,
         "failed_trials": failed_trials,
@@ -399,12 +497,12 @@ def write_best_csv(rows: List[Dict[str, object]], csv_path: Path = BEST_CSV) -> 
 def main() -> int:
     parser = argparse.ArgumentParser(description="-O2 seeded + random/greedy LLVM pass search")
     parser.add_argument("--program", type=Path, help="Optional single benchmark .c file")
-    parser.add_argument("--trials", type=int, default=80, help="Randomized trials per program on top of -O2 seeds")
+    parser.add_argument("--trials", type=int, default=40, help="Randomized trials per program on top of -O2 seeds")
     parser.add_argument("--min-len", type=int, default=6, help="Minimum custom pass sequence length")
     parser.add_argument("--max-len", type=int, default=12, help="Maximum custom pass sequence length")
     parser.add_argument("--greedy-steps", type=int, default=3, help="Max greedy refinement steps")
     parser.add_argument("--search-runs", type=int, default=3, help="Runs per candidate during search")
-    parser.add_argument("--verify-runs", type=int, default=10, help="Runs to verify final best sequence")
+    parser.add_argument("--verify-runs", type=int, default=15, help="Interleaved runs to verify final best sequence")
     parser.add_argument("--timeout", type=float, default=30.0, help="Timeout per execution")
     parser.add_argument("--cpu", type=int, default=2, help="CPU core for affinity pinning")
     parser.add_argument("--target", choices=["runtime", "size"], default="runtime", help="Optimization target")
@@ -445,10 +543,10 @@ def main() -> int:
         rows.append(res)
         write_best_csv(rows, csv_path=args.output)
 
-    beats_o3 = sum(1 for r in rows if float(r["speedup_vs_o3"]) > 1.01)
-    beats_o2 = sum(1 for r in rows if float(r["speedup_vs_o2"]) > 1.01)
+    beats_o3 = sum(1 for r in rows if float(r["speedup_vs_o3"]) > 1.05)
+    beats_o2 = sum(1 for r in rows if float(r["speedup_vs_o2"]) > 1.05)
     print(f"\n[summary] Saved {len(rows)} rows to {args.output}")
-    print(f"[summary] Beats -O3 (>1%): {beats_o3}/{len(rows)} | Beats -O2 (>1%): {beats_o2}/{len(rows)}")
+    print(f"[summary] Beats -O3 (>5%): {beats_o3}/{len(rows)} | Beats -O2 (>5%): {beats_o2}/{len(rows)}")
     return 0
 
 

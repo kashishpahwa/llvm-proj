@@ -4,17 +4,18 @@
 Investigate whether custom LLVM `opt` pass sequences selected per program—first via random/greedy search (headroom test) and then predicted from static LLVM IR features—can match or outperform standard compiler optimization levels (`-O2`, `-O3`, `-Os`) on runtime and binary size while preserving exact output correctness.
 
 ## 2. Benchmark Suite (`bench/`)
-Twelve self-contained C programs calibrated to run ~0.5–5s and verified with deterministic checksums:
-- **PolyBench kernels:** `gemm`, `jacobi_2d`, `lu`, `atax`, `2mm`, `bicg`, `mvt`
-- **Custom kernels:** `mm` (3-loop matmul), `sort` (hybrid merge/insertion sort), `stencil` (9-point 2D stencil), `string_ops` (pattern search + case transform + FNV-1a), `sieve` (Sieve of Eratosthenes)
+38 self-contained C programs across **19 kernel families** (size and loop-order variants) verified with deterministic checksums:
+- **PolyBench / Linear Algebra & Stencils:** `2mm`, `3mm`, `atax`, `bicg`, `cholesky`, `covariance`, `doitgen`, `fdtd_2d`, `gemm`, `jacobi_2d`, `lu`, `mvt`, `syrk`, `trmm`
+- **Custom Kernels:** `mm` (`i-j-k`, `i-k-j`, `256`), `sort`, `stencil`, `string_ops`, `sieve`
 
 ## 3. Methodology
-1. **IR Compilation & Harness (`scripts/bench.py`):** Compiles C to unoptimized IR via `clang -O0 -Xclang -disable-O0-optnone -S -emit-llvm`, applies `opt -passes=...`, compiles to binary, runs 10 times pinned to CPU core 2 (`taskset -c 2`), takes median runtime, records executable size and compile time, and verifies checksum against `-O0`.
-2. **Pass Search (`scripts/search.py`):** Samples 200–500 sequences of length 5–12 from a 15-pass pool (`sroa`, `instcombine`, `simplifycfg`, `gvn`, `licm`, `loop-unroll`, `loop-vectorize`, `slp-vectorizer`, `inline`, `mem2reg`, `early-cse`, `indvars`, `loop-rotate`, `dce`, `reassociate`), automatically inserts `loop-simplify,lcssa` when needed, catches `opt` errors, and applies greedy appending.
-3. **Feature Extraction (`scripts/features.py`):** Extracts `instruction_count`, `basic_blocks`, `branches`, `loads`, `stores`, `calls`, `arith_ops`, `mem_ops`, `loop_count`, `max_loop_depth`, `arith_mem_ratio`, `branch_density`, and `call_ratio`.
+1. **IR Compilation & Backend Codegen (`scripts/bench.py`):** Emits metadata-rich IR via `clang -O2 -Xclang -disable-llvm-passes -march=native -S -emit-llvm`, runs `opt -passes=...`, compiles bitcode with `clang -O3 -Xclang -disable-llvm-passes -march=native`, measures `.text` section size (`size`), and checks checksums against `-O0`.
+2. **`-O2`-Seeded Pass Search (`scripts/search.py`):** Starts from the expanded `-O2` pipeline (`opt -O2 -print-pipeline-passes`) and tests targeted loop-transformation strategies (`loop-interchange`, `loop-unroll-and-jam`, `loop-fusion`, `loop-distribute`, `loop-load-elim`) plus mutations. A 15-run interleaved confirmation gate keeps a candidate only if it beats `-O2` by `>2%`, eliminating winner's-curse regressions.
+3. **Static Features (`scripts/features.py`):** Extracts instruction counts, loop count/depth, nested loop ratio, arithmetic/memory ratio, FP op ratio, multi-dimensional GEP ratio, branch density, and kernel family.
 4. **Decision Engine (`scripts/engine.py`):**
-   - **v1 (Heuristic Rules):** Selects loop passes (`loop-rotate,licm,indvars,loop-unroll,loop-vectorize`) when `loop_count >= 4` or `max_loop_depth >= 2`; memory passes (`sroa,early-cse,gvn,licm`) when `arith_mem_ratio < 0.85`; early `inline` when `calls >= 5` or `call_ratio >= 0.03`.
-   - **v2 (ML Leave-One-Out CV):** Standardizes IR features and trains a 1-NN (or `DecisionTreeClassifier`) on the other $N-1$ programs to map a held-out benchmark to its nearest neighbor's best pass sequence.
+   - **v1 (`-O2` + Rules):** Anchored on `-O2`; injects `loop-interchange` for deep 3D multi-dim FP nests and `loop-fusion` for 2D stencil/multi-loop FP nests, leaving other kernels at `-O2`.
+   - **v2 (ML Leave-One-Family-Out):** Holds out the entire kernel family (`family != held_out_family`) so size variants never leak across train/test, predicting the best optimization strategy via standardized kNN or Decision Tree.
+5. **Interleaved Validation & Evaluation (`scripts/validate.py`, `scripts/evaluate.py`):** Re-times `-O2`, `-O3`, search, `v1`, and `v2` interleaved across 15 rounds (median ± half-IQR spread), uses a `±5%` tie band, and aggregates geomean speedup per kernel family.
 
 ## 4. Results Summary
 *(Run the pipeline inside WSL2 Ubuntu using `README.md`, then paste the output of `python scripts/evaluate.py` and attach `results/chart_speedup.png`, `results/chart_size.png`, and `results/chart_compile_time.png`.)*

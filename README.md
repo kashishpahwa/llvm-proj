@@ -99,11 +99,11 @@ python scripts/bench.py --program bench/mm.c --passes "default<O1>,function(loop
 python scripts/bench.py --baselines
 ```
 
-### Step 6: `-O2` seeded + random/greedy pass search
+### Step 6: `-O2` seeded + random/greedy pass search (with interleaved `-O2` gate)
 ```bash
-python scripts/search.py --trials 80 --greedy-steps 3
-# Or pivot to binary size:
-# python scripts/search.py --trials 80 --target size
+python scripts/search.py --trials 40 --greedy-steps 3
+# Or pivot to .text code size:
+# python scripts/search.py --trials 40 --target size
 ```
 
 ### Step 7: Static IR feature extraction
@@ -111,18 +111,19 @@ python scripts/search.py --trials 80 --greedy-steps 3
 python scripts/features.py
 ```
 
-### Step 8: Decision engine (v1 rules + v2 Leave-One-Out ML)
+### Step 8: Decision engine (`v1` `-O2`+rules + `v2` Leave-One-Family-Out ML)
 ```bash
 python scripts/engine.py --model knn
 # Or decision tree:
 # python scripts/engine.py --model tree
 ```
 
-### Step 9: Evaluation & charts
+### Step 9: Interleaved 15-run validation, per-family evaluation & charts
 ```bash
-python scripts/evaluate.py
+python scripts/validate.py --runs 15
+python scripts/evaluate.py --win-tol 0.05
 ```
-Outputs `results/eval_summary.csv` and charts `results/chart_speedup.png`, `results/chart_size.png`, and `results/chart_compile_time.png`.
+Outputs `results/validated.csv`, `results/eval_summary.csv`, `results/eval_by_family.csv`, and charts `results/chart_family_speedup.png`, `results/chart_speedup.png`, `results/chart_size.png`, and `results/chart_compile_time.png`.
 
 ### Step 10 (Stretch): Per-function optimization
 ```bash
