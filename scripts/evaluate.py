@@ -35,9 +35,9 @@ TIE_TOL = 0.05  # +/- 5% tie band to avoid counting timing noise as wins
 
 
 def classify_wtl(candidate_rt: float, ref_rt: float, tol: float = TIE_TOL) -> str:
-    """Classify candidate vs reference runtime as win, tie, or loss."""
+    """Classify candidate vs reference runtime as win, tie, loss, or 'not run'."""
     if not np.isfinite(candidate_rt) or not np.isfinite(ref_rt) or ref_rt <= 0:
-        return "loss"
+        return "not run"
     ratio = candidate_rt / ref_rt
     if ratio < (1.0 - tol):
         return "win"
@@ -67,10 +67,17 @@ def add_wtl_columns(df: pd.DataFrame, tol: float = TIE_TOL) -> pd.DataFrame:
         ("search_vs_o3", "search_runtime", "o3_runtime", "search_correct"),
     ]
     for col_name, cand_col, ref_col, ok_col in pairs:
-        out[col_name] = [
-            classify_wtl(float(r[cand_col]), float(r[ref_col]), tol=tol) if bool(r.get(ok_col, True)) else "loss"
-            for r in out.to_dict(orient="records")
-        ]
+        labels = []
+        for r in out.to_dict(orient="records"):
+            cand_val = pd.to_numeric(r.get(cand_col, np.nan), errors="coerce")
+            ref_val = pd.to_numeric(r.get(ref_col, np.nan), errors="coerce")
+            if not np.isfinite(cand_val) or not np.isfinite(ref_val):
+                labels.append("not run")
+            elif not bool(r.get(ok_col, False)):
+                labels.append("loss")
+            else:
+                labels.append(classify_wtl(float(cand_val), float(ref_val), tol=tol))
+        out[col_name] = labels
     return out
 
 
@@ -178,14 +185,20 @@ def plot_charts(df: pd.DataFrame, fam_df: pd.DataFrame, out_dir: Path = bench.RE
 
 
 def print_wtl_summary(df: pd.DataFrame) -> None:
-    """Print wins/ties/losses counts across evaluated columns."""
+    """Print wins/ties/losses/not-run counts across evaluated columns."""
     for col in ["search_vs_o2", "v1_vs_o2", "v2_vs_o2", "search_vs_o3", "v1_vs_o3", "v2_vs_o3"]:
         if col in df.columns:
             vc = df[col].value_counts().to_dict()
             w = vc.get("win", 0)
             t = vc.get("tie", 0)
             l = vc.get("loss", 0)
-            print(f"  {col:14s}: {w} wins / {t} ties / {l} losses")
+            nr = vc.get("not run", 0)
+            if nr == len(df):
+                print(f"  {col:14s}: not run")
+            elif nr > 0:
+                print(f"  {col:14s}: {w} wins / {t} ties / {l} losses ({nr} not run)")
+            else:
+                print(f"  {col:14s}: {w} wins / {t} ties / {l} losses")
 
 
 def main() -> int:
@@ -220,15 +233,19 @@ def main() -> int:
     fam_df.to_csv(FAMILY_CSV, index=False)
 
     cols = [
-        "program",
-        "family",
-        "o2_runtime",
-        "o2_spread",
-        "search_speedup_vs_o2",
-        "v1_speedup_vs_o2",
-        "v2_speedup_vs_o2",
-        "v1_correct",
-        "v2_correct",
+        c for c in [
+            "program",
+            "family",
+            "o2_runtime",
+            "o2_spread",
+            "search_speedup_vs_o2",
+            "v1_speedup_vs_o2",
+            "v2_speedup_vs_o2",
+            "search_correct",
+            "v1_correct",
+            "v2_correct",
+        ]
+        if c in df.columns and not (c.startswith(("v1_", "v2_", "search_")) and df[c].isna().all())
     ]
     print("=== Per-Program Validated Summary ===")
     print(df[cols].to_string(index=False))
