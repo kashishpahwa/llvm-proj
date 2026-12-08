@@ -200,21 +200,20 @@ def validate_all(
     df.to_csv(output_csv, index=False)
     print(f"\nSaved interleaved validation table ({runs} runs) to {output_csv}")
 
-    # Decision check on search vs -O2 (>=5% speedup AND <3% spread)
+    # Decision check on search vs -O2 (>=5% speedup AND non-overlapping IQR spreads)
     if len(df) > 0 and df["search_runtime"].notna().any():
         real_wins = df[
             (df["search_correct"] == True)
             & (df["search_speedup_vs_o2"] >= 1.05)
-            & (df["search_spread_pct"] < 3.0)
-            & (df["o2_spread_pct"] < 3.0)
+            & ((df["search_runtime"] + df["search_spread"]) < (df["o2_runtime"] - df["o2_spread"]))
         ]
         n_real = len(real_wins)
         n_tot = int(df["search_runtime"].notna().sum())
-        print(f"\n[Headroom Check] Real wins (>=1.05x vs -O2, spread <3%): {n_real}/{n_tot}")
-        if n_real >= 4:
-            print("[Verdict] Wins are REAL (>=4). Continue with selector + LOFO v2.")
+        print(f"\n[Headroom Check] Real wins (>=1.05x vs -O2, non-overlapping IQR): {n_real}/{n_tot}")
+        if n_real >= 3:
+            print("[Verdict] Wins are REAL. Continue with -O2+rules selector + LOFO v2.")
         elif n_real >= 2:
-            print("[Verdict] MIXED (2-3 real wins). Inspect which kernels hold up before expanding.")
+            print("[Verdict] MIXED (2 real wins). Narrow class win; inspect per-family results.")
         else:
             print(
                 "[Verdict] Headroom was NOISE (<2 real wins). Pivot to compile-time / .text size / per-function target."

@@ -76,7 +76,7 @@ def predict_v1_strategy(row: Dict[str, float]) -> str:
     if fp_ratio >= 0.02 and multi_dim_ratio >= 0.15:
         if depth >= 3:
             return "o2_interchange"
-        if depth == 2 and nested >= 3 and branch_density < 0.14:
+        if depth == 2 and nested >= 2 and branch_density < 0.14:
             return "o2_fusion"
     return "o2_base"
 
