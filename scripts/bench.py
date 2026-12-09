@@ -527,14 +527,27 @@ def print_o2_pipeline(src_path: Path) -> None:
         print(get_o2_pipeline_string(ll_path, opt_path=opt_path))
 
 
+def normalize_opt_flag(flag: str) -> str:
+    """Normalize 'O2' or '-O2' to '-O2' so CLI flags starting with '-' never confuse argparse."""
+    f = flag.strip()
+    if f and not f.startswith("-") and f.startswith("O"):
+        return f"-{f}"
+    return f
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="LLVM pass-sequence benchmark harness")
     parser.add_argument("--program", type=Path, help="Path to C benchmark file (e.g. bench/mm.c)")
     parser.add_argument("--bench-dir", type=Path, default=BENCH_DIR, help="Directory containing .c benchmarks")
     parser.add_argument("--passes", type=str, help="Comma-separated opt pass list or baseline flag (-O2)")
     parser.add_argument("--baselines", action="store_true", help="Run baseline flags on all benchmarks in --bench-dir")
-    parser.add_argument("--flags", nargs="+", default=BASELINES, help="Baseline flags to run (default: -O0 -O1 -O2 -O3 -Os)")
-    parser.add_argument("--ref-flag", type=str, default="-O0", help="Reference flag for output check (-O0 or -O2)")
+    parser.add_argument(
+        "--flags",
+        type=str,
+        default=",".join(BASELINES),
+        help="Comma-separated baseline flags (e.g. O2,O3 or -O2,-O3)",
+    )
+    parser.add_argument("--ref-flag", type=str, default="O0", help="Reference flag for output check (O0 or O2)")
     parser.add_argument("--print-o2-pipeline", action="store_true", help="Print opt -O2 pass pipeline for --program")
     parser.add_argument("--runs", type=int, default=10, help="Number of executions per median (default: 10)")
     parser.add_argument("--timeout", type=float, default=30.0, help="Timeout per run in seconds (default: 30)")
@@ -549,19 +562,21 @@ def main() -> int:
             print_o2_pipeline(args.program)
             return 0
 
+        ref_flag = normalize_opt_flag(args.ref_flag)
         if args.baselines:
             programs = discover_benchmarks(args.bench_dir)
             if not programs:
                 print(f"No .c files found in {args.bench_dir}", file=sys.stderr)
                 return 1
+            parsed_flags = [normalize_opt_flag(x) for x in args.flags.split(",") if x.strip()]
             run_baselines(
                 programs,
                 runs=args.runs,
                 timeout=args.timeout,
                 cpu_core=args.cpu,
                 csv_path=args.output,
-                flags=args.flags,
-                ref_flag=args.ref_flag,
+                flags=parsed_flags,
+                ref_flag=ref_flag,
             )
             return 0
 
@@ -570,7 +585,7 @@ def main() -> int:
 
         clang_path, opt_path = check_toolchain()
         ref_checksum, _, _, _ = get_reference(
-            args.program, opt_flag=args.ref_flag, clang_path=clang_path, timeout=args.timeout, cpu_core=args.cpu
+            args.program, opt_flag=ref_flag, clang_path=clang_path, timeout=args.timeout, cpu_core=args.cpu
         )
         row = benchmark_config(
             src_path=args.program,

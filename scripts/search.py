@@ -511,7 +511,7 @@ def main() -> int:
     parser.add_argument("--program", type=Path, help="Optional single benchmark .c file")
     parser.add_argument("--programs", nargs="+", help="Optional list of benchmark names (e.g. mvt_800 mm_ikj)")
     parser.add_argument("--bench-dir", type=Path, default=bench.BENCH_DIR, help="Directory containing .c benchmarks")
-    parser.add_argument("--ref-flag", type=str, default="-O0", help="Reference flag for output check (-O0 or -O2)")
+    parser.add_argument("--ref-flag", type=str, default="O0", help="Reference flag for output check (O0 or O2)")
     parser.add_argument("--runs-csv", type=Path, default=bench.RUNS_CSV, help="Runs CSV log path")
     parser.add_argument("--trials", type=int, default=40, help="Randomized trials per program on top of -O2 seeds")
     parser.add_argument("--min-len", type=int, default=6, help="Minimum custom pass sequence length")
@@ -561,7 +561,7 @@ def main() -> int:
             debug_errors=args.debug_errors,
             clang_path=clang_path,
             opt_path=opt_path,
-            ref_flag=args.ref_flag,
+            ref_flag=bench.normalize_opt_flag(args.ref_flag),
             runs_csv=args.runs_csv,
         )
         rows.append(res)

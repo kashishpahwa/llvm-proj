@@ -235,7 +235,7 @@ def main() -> int:
         help="Optional subset of benchmark names (e.g. --programs mvt_800 mvt_row mvt gemm_256 mm_ikj jacobi_2d)",
     )
     parser.add_argument("--bench-dir", type=Path, default=bench.BENCH_DIR, help="Directory containing .c benchmarks")
-    parser.add_argument("--ref-flag", type=str, default="-O0", help="Reference flag for output check (-O0 or -O2)")
+    parser.add_argument("--ref-flag", type=str, default="O0", help="Reference flag for output check (O0 or O2)")
     parser.add_argument("--best", type=Path, default=search_mod.BEST_CSV, help="Path to best.csv")
     parser.add_argument("--predictions", type=Path, default=engine_mod.PREDICTIONS_CSV, help="Path to predictions.csv")
     parser.add_argument("--only-search", action="store_true", help="Only validate -O2, -O3, and search (skip v1/v2)")
@@ -250,7 +250,7 @@ def main() -> int:
             seed=args.seed,
             programs_filter=args.programs,
             bench_dir=args.bench_dir,
-            ref_flag=args.ref_flag,
+            ref_flag=bench.normalize_opt_flag(args.ref_flag),
             best_csv=args.best,
             predictions_csv=args.predictions,
             only_search=args.only_search,
